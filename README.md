@@ -28,6 +28,8 @@ bun install
 homestead discover   # Find all your local models
 homestead serve model-name  # Serve any model on :8080
 homestead ui         # Launch the web dashboard
+homestead purge      # Preview stale HF blobs, dead registry rows, leftover state
+homestead purge --yes  # Apply (add --hf / --registry / --state to limit scope)
 ```
 
 ## Try it on Colab

@@ -5,12 +5,15 @@ import { scanOllama } from "../scanners/ollama.js"
 import { scanHfHub } from "../scanners/hf-hub.js"
 import { scanGgufFiles } from "../scanners/gguf-file.js"
 import { scanMlx } from "../scanners/mlx.js"
+import { scanLmStudio } from "../scanners/lm-studio.js"
+import { loadServers } from "./server-state.js"
 
 const scanners: Scanner[] = [
   { name: "Ollama", source: "ollama", priority: 1, scan: scanOllama },
   { name: "HF Hub", source: "hf-hub", priority: 2, scan: scanHfHub },
   { name: "GGUF Files", source: "gguf-file", priority: 3, scan: scanGgufFiles },
   { name: "MLX Models", source: "mlx", priority: 4, scan: scanMlx },
+  { name: "LM Studio", source: "lm-studio", priority: 5, scan: () => scanLmStudio() },
 ]
 
 export function registerScanner(scanner: Scanner): void {
@@ -30,7 +33,7 @@ export async function runDiscovery(registry: Registry): Promise<DiscoverResult> 
 
       // Clear stale entries before upserting fresh results for this source
       if (models.length > 0) {
-        registry.deleteBySource(scanner.source)
+        registry.deleteBySourceExcept(scanner.source, models.map((m) => m.id))
         const result = registry.upsertMany(models)
         newModels += result.inserted
       } else {
@@ -46,6 +49,7 @@ export async function runDiscovery(registry: Registry): Promise<DiscoverResult> 
   }
 
   registry.dedupCrossSource("mlx", "hf-hub")
+  registry.reconcileServing(loadServers().map((s) => s.modelId))
 
   const elapsedMs = Math.round(performance.now() - start)
   return { scanned, found: totalFound, newModels, updatedModels: 0, failedScanners, elapsedMs }

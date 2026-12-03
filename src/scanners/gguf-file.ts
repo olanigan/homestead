@@ -14,11 +14,10 @@ const searchPaths: SearchPath[] = [
   { path: join(homedir(), ".unsloth"), source: "gguf-file", glob: "*.gguf" },
   { path: join(homedir(), ".ollama", "models", ".studio_links"), source: "ollama", glob: "*.gguf" },
   { path: join(homedir(), "models"), source: "gguf-file", glob: "*.gguf" },
-  { path: join(homedir(), ".lmstudio", "models"), source: "gguf-file", glob: "*.gguf" },
   { path: "/usr/local/models", source: "gguf-file", glob: "*.gguf" },
 ]
 
-function findGgufFiles(dir: string, maxDepth = 3): string[] {
+export function findGgufFiles(dir: string, maxDepth = 3): string[] {
   if (!existsSync(dir)) return []
   try {
     const results: string[] = []
@@ -37,7 +36,7 @@ function findGgufFiles(dir: string, maxDepth = 3): string[] {
   }
 }
 
-function detectQuantFromPath(filepath: string): string | null {
+export function detectQuantFromPath(filepath: string): string | null {
   const match = filepath.match(/Q\d+_\w+|q\d+_\w+|fp16|f16|fp32|f32|BF16|bf16/i)
   return match ? match[0].toUpperCase() : null
 }
