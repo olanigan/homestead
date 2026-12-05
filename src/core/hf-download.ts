@@ -3,6 +3,8 @@ import type { AccessToken, RepoDesignation } from "@huggingface/hub"
 import { existsSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { createInterface } from "node:readline"
+import { detectHardware } from "./hardware.js"
+import { formatFitBadge, parseParameterCountB, rankVariantsForHardware } from "./fit.js"
 
 export interface GgufFile {
   path: string
@@ -185,22 +187,63 @@ export async function pullGguf(
   const variants = groupGgufVariants(files)
   const mmprojFiles = files.filter((f) => f.isMmproj)
 
+  const fitByVariant = new Map<string, string>()
+  try {
+    const hw = detectHardware()
+    const paramB = parseParameterCountB(repo)
+    const assessments = rankVariantsForHardware(
+      variants.map((v) => ({
+        name: v.name,
+        weightsBytes: v.totalSize,
+        shardCount: v.shardCount,
+      })),
+      hw,
+      {
+        arch: paramB !== undefined ? { parameterCountB: paramB } : null,
+        ctxSize: 32768,
+        kvQuant: "q8_0",
+        task: "coding",
+      }
+    )
+    for (const a of assessments) {
+      fitByVariant.set(a.name, formatFitBadge(a.verdict))
+    }
+  } catch {
+    // Hardware probe is best-effort and non-fatal
+  }
+
+  const showFit = fitByVariant.size > 0
+  const nameWidth = showFit ? 56 : 60
+  const sizeWidth = showFit ? 11 : 12
+
   console.log(`\n  GGUF files in ${repo}:\n`)
-  console.log(`  ${"FILE".padEnd(60)} ${"SIZE".padEnd(12)}`)
-  console.log(`  ${"─".repeat(60)} ${"─".repeat(12)}`)
+  if (showFit) {
+    console.log(`  ${"FILE".padEnd(nameWidth)} ${"SIZE".padEnd(sizeWidth)} ${"FIT"}`)
+    console.log(`  ${"─".repeat(nameWidth)} ${"─".repeat(sizeWidth)} ${"─".repeat(10)}`)
+  } else {
+    console.log(`  ${"FILE".padEnd(nameWidth)} ${"SIZE".padEnd(sizeWidth)}`)
+    console.log(`  ${"─".repeat(nameWidth)} ${"─".repeat(sizeWidth)}`)
+  }
 
   for (const v of variants) {
     const base = v.name.split("/").pop() ?? v.name
     const label = v.shardCount > 1 ? `${base} (${v.shardCount} shards)` : base
-    const displayName = label.length > 58 ? label.slice(0, 55) + "..." : label
+    const maxLen = nameWidth - 2
+    const displayName = label.length > maxLen ? label.slice(0, maxLen - 3) + "..." : label
     const sizeStr = formatBytes(v.totalSize)
-    console.log(`  ${displayName.padEnd(60)} ${sizeStr.padEnd(12)}`)
+    if (showFit) {
+      const fit = fitByVariant.get(v.name) ?? ""
+      console.log(`  ${displayName.padEnd(nameWidth)} ${sizeStr.padEnd(sizeWidth)} ${fit}`)
+    } else {
+      console.log(`  ${displayName.padEnd(nameWidth)} ${sizeStr.padEnd(sizeWidth)}`)
+    }
   }
   for (const f of mmprojFiles) {
     const name = f.path.split("/").pop() ?? f.path
-    const displayName = name.length > 58 ? name.slice(0, 55) + "..." : name
+    const maxLen = nameWidth - 2
+    const displayName = name.length > maxLen ? name.slice(0, maxLen - 3) + "..." : name
     const sizeStr = formatBytes(f.size)
-    console.log(`  ${displayName.padEnd(60)} ${sizeStr.padEnd(12)}`)
+    console.log(`  ${displayName.padEnd(nameWidth)} ${sizeStr.padEnd(sizeWidth)}`)
   }
 
   if (opts?.listOnly) return
@@ -230,7 +273,9 @@ export async function pullGguf(
       const v = variants[i]!
       const name = v.name.split("/").pop() ?? v.name
       const shardSuffix = v.shardCount > 1 ? ` (${v.shardCount} shards)` : ""
-      console.log(`  [${i + 1}] ${name}${shardSuffix} (${formatBytes(v.totalSize)})`)
+      const fitBadge = fitByVariant.get(v.name)
+      const fitSuffix = fitBadge ? `  [${fitBadge}]` : ""
+      console.log(`  [${i + 1}] ${name}${shardSuffix} (${formatBytes(v.totalSize)})${fitSuffix}`)
     }
     const choice = await prompt(`  Select file [1-${variants.length}]: `)
     const idx = parseInt(choice, 10) - 1

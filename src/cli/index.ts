@@ -505,6 +505,185 @@ export function registerCli(program: Command): void {
     })
 
   program
+    .command("fit")
+    .description("Check hardware fit and recommend quantization for a model or HuggingFace repo")
+    .argument("<target>", "Local model name/ID, .gguf path, or HuggingFace repo (hf://org/repo or org/repo)")
+    .option("--ctx <tokens>", "Context window size in tokens (default: 65536 for coding, 32768 for chat)")
+    .option("--kv-quant <quant>", "KV cache quantization: f16, q8_0, or q4_0 (default: q8_0 for coding, f16 for chat)")
+    .option("--task <task>", "Target workload: coding or chat", "coding")
+    .option("--json", "Emit JSON")
+    .action(async (target: string, opts: { ctx?: string; kvQuant?: string; task?: string; json?: boolean }) => {
+      const taskRaw = (opts.task ?? "coding").toLowerCase()
+      if (taskRaw !== "coding" && taskRaw !== "chat") {
+        logger.error(`Invalid --task "${opts.task}". Expected "coding" or "chat".`)
+        process.exit(1)
+      }
+      const task = taskRaw as "coding" | "chat"
+
+      const defaultCtx = task === "coding" ? 65536 : 32768
+      const ctxSize = opts.ctx ? parseInt(opts.ctx, 10) : defaultCtx
+      if (!Number.isFinite(ctxSize) || ctxSize <= 0) {
+        logger.error(`Invalid --ctx "${opts.ctx}". Expected a positive integer.`)
+        process.exit(1)
+      }
+
+      const defaultKvQuant = task === "coding" ? "q8_0" : "f16"
+      const kvQuantRaw = (opts.kvQuant ?? defaultKvQuant).toLowerCase()
+      if (kvQuantRaw !== "f16" && kvQuantRaw !== "q8_0" && kvQuantRaw !== "q4_0") {
+        logger.error(`Invalid --kv-quant "${opts.kvQuant}". Expected "f16", "q8_0", or "q4_0".`)
+        process.exit(1)
+      }
+      const kvQuant = kvQuantRaw as "f16" | "q8_0" | "q4_0"
+
+      const { detectHardware } = await import("../core/hardware.js")
+      const {
+        archHintFromGguf,
+        fetchHfArchHint,
+        formatFitBadge,
+        parseParameterCountB,
+        rankVariantsForHardware,
+      } = await import("../core/fit.js")
+
+      const hw = detectHardware()
+      const registered = registry.get(target)
+      const isLocalFile = !registered && existsSync(target)
+      const isHfTarget = !registered && !isLocalFile && (target.startsWith("hf://") || target.includes("/"))
+
+      let variants: Array<{ name: string; weightsBytes: number; quant?: string | null; shardCount?: number }> = []
+      let archHint = null
+      let sourceKind: "hf" | "local" = "local"
+      let hfRepo: string | null = null
+
+      if (registered) {
+        let modelPath = registered.path
+        if (registered.source === "hf-hub" && registered.format === "gguf" && !/\.gguf$/i.test(modelPath)) {
+          const { resolveHfGgufPath } = await import("../scanners/hf-hub.js")
+          const resolved = resolveHfGgufPath(modelPath)
+          if (resolved) modelPath = resolved
+        }
+        const { readGgufMetadata } = await import("../core/gguf.js")
+        const meta = existsSync(modelPath) && /\.gguf$/i.test(modelPath) ? readGgufMetadata(modelPath) : null
+        archHint = archHintFromGguf(meta, registered.name)
+        variants = [
+          {
+            name: registered.name,
+            weightsBytes: registered.sizeBytes,
+            quant: registered.quantization,
+          },
+        ]
+      } else if (isLocalFile) {
+        const resolvedPath = resolve(target)
+        const stat = statSync(resolvedPath)
+        const baseName = resolvedPath.split("/").pop() || target
+        const { readGgufMetadata } = await import("../core/gguf.js")
+        const meta = /\.gguf$/i.test(resolvedPath) ? readGgufMetadata(resolvedPath) : null
+        archHint = archHintFromGguf(meta, baseName)
+        variants = [
+          {
+            name: baseName,
+            weightsBytes: stat.size,
+          },
+        ]
+      } else if (isHfTarget) {
+        sourceKind = "hf"
+        hfRepo = target.replace(/^hf:\/\//, "")
+        const token = process.env.HF_TOKEN
+        const { listGgufFiles, groupGgufVariants } = await import("../core/hf-download.js")
+        const [files, fetchedArch] = await Promise.all([
+          listGgufFiles(hfRepo, token),
+          fetchHfArchHint(hfRepo, token),
+        ])
+        const grouped = groupGgufVariants(files)
+        if (grouped.length === 0) {
+          if (opts.json) {
+            logger.log(JSON.stringify({ hardware: hw, target, ctxSize, kvQuant, task, variants: [], recommended: null }, null, 2))
+            return
+          }
+          logger.log(`  No GGUF files found in ${hfRepo}.`)
+          return
+        }
+        const paramB = parseParameterCountB(hfRepo)
+        archHint = fetchedArch ?? (paramB !== undefined ? { parameterCountB: paramB } : null)
+        variants = grouped.map((v) => ({
+          name: v.name,
+          weightsBytes: v.totalSize,
+          shardCount: v.shardCount,
+        }))
+      } else {
+        logger.error(`Target not found: ${target}. Provide a local model name/ID, .gguf path, or HF repo (org/repo).`)
+        process.exit(1)
+      }
+
+      const assessments = rankVariantsForHardware(variants, hw, {
+        arch: archHint,
+        ctxSize,
+        kvQuant,
+        task,
+      })
+
+      const recommended =
+        assessments.find((a) => a.verdict === "optimal") ??
+        assessments.find((a) => a.verdict === "fits") ??
+        assessments.find((a) => a.verdict === "tight") ??
+        null
+
+      if (opts.json) {
+        logger.log(
+          JSON.stringify(
+            {
+              hardware: hw,
+              target,
+              ctxSize,
+              kvQuant,
+              task,
+              variants: assessments,
+              recommended,
+            },
+            null,
+            2
+          )
+        )
+        return
+      }
+
+      const hwSummary = hw.unifiedMemory
+        ? `${hw.cpuModel} (${hw.cpuCores} cores) · ${formatBytes(hw.totalRamBytes)} unified · ${formatBytes(hw.gpuBudgetBytes)} GPU budget`
+        : hw.gpus.length > 0
+          ? `${hw.gpus.map((g) => g.name).join(" + ")} · ${formatBytes(hw.gpuBudgetBytes)} VRAM budget · ${formatBytes(hw.totalRamBytes)} RAM`
+          : `${hw.cpuModel} (${hw.cpuCores} cores) · CPU-only · ${formatBytes(hw.totalBudgetBytes)} RAM budget`
+
+      logger.log(`\n  Hardware: ${hwSummary}`)
+      logger.log(`  Target:   ${hfRepo ?? target} · ctx ${ctxSize} · kv ${kvQuant} · task ${task}\n`)
+
+      logger.log(`  ${"QUANT".padEnd(16)} ${"SIZE".padEnd(10)} ${"EST RAM".padEnd(10)} ${"FIT".padEnd(11)} ${"NOTES"}`)
+      logger.log(`  ${"─".repeat(16)} ${"─".repeat(10)} ${"─".repeat(10)} ${"─".repeat(11)} ${"─".repeat(36)}`)
+      for (const a of assessments) {
+        const quantLabel = a.quant ?? (a.name.split("/").pop() ?? a.name).slice(0, 14)
+        const sizeStr = formatBytes(a.weightsBytes)
+        const ramStr = formatBytes(a.totalRequiredBytes)
+        const fitStr = formatFitBadge(a.verdict)
+        const noteStr = a.notes.join("; ")
+        logger.log(
+          `  ${quantLabel.padEnd(16)} ${sizeStr.padEnd(10)} ${ramStr.padEnd(10)} ${fitStr.padEnd(11)} ${noteStr}`
+        )
+      }
+
+      if (recommended) {
+        const flagHint = recommended.recommendedFlags.length > 0
+          ? `  (flags: ${recommended.recommendedFlags.join(" ")})`
+          : ""
+        if (sourceKind === "hf" && hfRepo) {
+          const filter = recommended.quant ?? (recommended.name.split("/").pop() ?? recommended.name)
+          logger.log(`\n  Recommended: homestead pull hf://${hfRepo} --file "${filter}"${flagHint}`)
+        } else {
+          logger.log(`\n  Recommended: homestead serve ${target}${flagHint}`)
+        }
+      } else {
+        logger.log(`\n  No variant fits in available memory (${formatBytes(hw.totalBudgetBytes)} total budget).`)
+      }
+    })
+
+  program
     .command("pull")
     .description("Download a model from HuggingFace, Ollama, or URL")
     .argument("<uri>", "Model URI (hf://org/model, ollama://model, or http URL)")
