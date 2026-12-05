@@ -5,6 +5,7 @@ import type { ModelSource, ModelRecord, ServingProcess } from "../types.js"
 import { Registry } from "../core/registry.js"
 import { discoverAll } from "../core/scanner.js"
 import { engineManager } from "../engines/index.js"
+import { formatBytes } from "../core/format.js"
 interface ListOptions {
   source?: ModelSource
   format?: string
@@ -347,13 +348,20 @@ export function registerCli(program: Command): void {
 
   program
     .command("purge")
-    .description("Find stale HF cache blobs, dead registry rows and leftover state. Dry-run unless --yes")
+    .description("Remove stale HF cache blobs, dead registry rows and leftover state, or chosen models (--model / --select). Dry-run unless --yes")
     .option("--hf", "HF hub cache: incomplete downloads, unreferenced blobs, old xet logs")
     .option("--registry", "Registry rows whose file is gone, and duplicate rows for the same file")
     .option("--state", "Stale pid files and old registry backups")
+    .option("-m, --model <name>", "Remove a specific model by name or id (repeatable; skips the stale-item scan)", (v: string, prev: string[] | undefined) => [...(prev ?? []), v])
+    .option("-s, --select", "Pick models to remove from an interactive list")
     .option("--yes", "Actually delete (default is a dry-run)")
     .option("--json", "Emit JSON")
-    .action(async (opts: { hf?: boolean; registry?: boolean; state?: boolean; yes?: boolean; json?: boolean }) => {
+    .action(async (opts: { hf?: boolean; registry?: boolean; state?: boolean; model?: string[]; select?: boolean; yes?: boolean; json?: boolean }) => {
+      if (opts.model?.length || opts.select) {
+        const { purgeModels } = await import("./purge-models.js")
+        await purgeModels(registry, opts, logger)
+        return
+      }
       const { planPurge, executePurge, PURGE_CATEGORIES } = await import("../core/purge.js")
       const { loadServers } = await import("../core/server-state.js")
 
@@ -473,11 +481,4 @@ export function registerCli(program: Command): void {
       const extPath = new URL("../../pi-extension", import.meta.url).pathname
       logger.log(extPath)
     })
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B"
-  const units = ["B", "KB", "MB", "GB", "TB"]
-  const i = Math.floor(Math.log(bytes) / Math.log(1024))
-  return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`
 }

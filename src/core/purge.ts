@@ -4,7 +4,7 @@ import { join, resolve, sep, basename } from "node:path"
 import type { ModelRecord } from "../types.js"
 import type { Registry } from "./registry.js"
 
-export type PurgeCategory = "hf-incomplete" | "hf-orphan-blobs" | "hf-xet-logs" | "registry-missing" | "registry-dup" | "state"
+export type PurgeCategory = "model" | "hf-incomplete" | "hf-orphan-blobs" | "hf-xet-logs" | "registry-missing" | "registry-dup" | "state"
 
 export const PURGE_CATEGORIES: PurgeCategory[] = [
   "hf-incomplete",
@@ -20,7 +20,9 @@ export interface PurgeItem {
   description: string
   /** Absolute path for file/dir items; registry model id for registry items. */
   target: string
-  kind: "file" | "dir" | "registry"
+  kind: "file" | "dir" | "registry" | "ollama"
+  /** Ollama server base URL for kind "ollama" items. */
+  endpoint?: string
   bytes: number
   /** Extra paths removed together with target (e.g. HF .locks entry). */
   extraPaths?: string[]
@@ -319,13 +321,14 @@ export function planPurge(models: ModelRecord[], opts: PurgeOptions = {}): Purge
 export interface PurgeResult {
   removedPaths: number
   removedRegistryRows: number
+  ollamaRemoved: number
   freedBytes: number
   errors: { target: string; error: string }[]
 }
 
 /** Apply a plan. Every filesystem path is re-checked against the plan's roots before deletion. */
 export function executePurge(plan: PurgePlan, registry: Registry): PurgeResult {
-  const result: PurgeResult = { removedPaths: 0, removedRegistryRows: 0, freedBytes: 0, errors: [] }
+  const result: PurgeResult = { removedPaths: 0, removedRegistryRows: 0, ollamaRemoved: 0, freedBytes: 0, errors: [] }
   const allowed = (p: string) => plan.roots.some((r) => isInside(r, p))
   const seenRegistry = new Set<string>()
 
@@ -336,6 +339,7 @@ export function executePurge(plan: PurgePlan, registry: Registry): PurgeResult {
   }
 
   for (const item of plan.items) {
+    if (item.kind === "ollama") continue // handled asynchronously by executeModelRemoval
     if (item.kind === "registry") {
       removeRegistry(item.target)
       continue

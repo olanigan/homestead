@@ -30,6 +30,8 @@ homestead serve model-name  # Serve any model on :8080
 homestead ui         # Launch the web dashboard
 homestead purge      # Preview stale HF blobs, dead registry rows, leftover state
 homestead purge --yes  # Apply (add --hf / --registry / --state to limit scope)
+homestead purge --select  # Pick models to delete from an interactive list
+homestead purge -m "name" -m "other"  # Preview deleting named models (add --yes to apply)
 ```
 
 ## Try it on Colab
