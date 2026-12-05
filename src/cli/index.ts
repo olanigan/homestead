@@ -346,6 +346,68 @@ export function registerCli(program: Command): void {
     })
 
   program
+    .command("purge")
+    .description("Find stale HF cache blobs, dead registry rows and leftover state. Dry-run unless --yes")
+    .option("--hf", "HF hub cache: incomplete downloads, unreferenced blobs, old xet logs")
+    .option("--registry", "Registry rows whose file is gone, and duplicate rows for the same file")
+    .option("--state", "Stale pid files and old registry backups")
+    .option("--yes", "Actually delete (default is a dry-run)")
+    .option("--json", "Emit JSON")
+    .action(async (opts: { hf?: boolean; registry?: boolean; state?: boolean; yes?: boolean; json?: boolean }) => {
+      const { planPurge, executePurge, PURGE_CATEGORIES } = await import("../core/purge.js")
+      const { loadServers } = await import("../core/server-state.js")
+
+      const selected = new Set<string>()
+      if (opts.hf) ["hf-incomplete", "hf-orphan-blobs", "hf-xet-logs"].forEach((c) => selected.add(c))
+      if (opts.registry) ["registry-missing", "registry-dup"].forEach((c) => selected.add(c))
+      if (opts.state) selected.add("state")
+      const categories = selected.size === 0 ? PURGE_CATEGORIES : PURGE_CATEGORIES.filter((c) => selected.has(c))
+
+      const plan = planPurge(registry.list(), {
+        categories,
+        protectedModelIds: loadServers().map((s) => s.modelId),
+      })
+
+      if (opts.json && !opts.yes) {
+        logger.log(JSON.stringify(plan, null, 2))
+        return
+      }
+
+      if (plan.items.length === 0) {
+        logger.log("\n  Nothing to purge.")
+        return
+      }
+
+      const byCategory = new Map<string, typeof plan.items>()
+      for (const item of plan.items) byCategory.set(item.category, [...(byCategory.get(item.category) ?? []), item])
+
+      logger.log(`\n  ${opts.yes ? "Purging" : "Dry-run: would purge"} ${plan.items.length} item(s), ${formatBytes(plan.reclaimableBytes)} on disk`)
+      for (const [category, group] of byCategory) {
+        const bytes = group.reduce((sum, i) => sum + i.bytes, 0)
+        logger.log(`\n  ${category} (${group.length}, ${formatBytes(bytes)})`)
+        for (const item of group) {
+          const size = item.kind === "registry" ? "row" : formatBytes(item.bytes)
+          logger.log(`    ${size.padEnd(9)} ${item.target}`)
+          logger.log(`              ${item.description}`)
+        }
+      }
+
+      if (!opts.yes) {
+        logger.log(`\n  Nothing deleted. Re-run with --yes to apply.`)
+        return
+      }
+
+      const result = executePurge(plan, registry)
+      if (opts.json) {
+        logger.log(JSON.stringify(result, null, 2))
+        return
+      }
+      logger.log(`\n  Removed ${result.removedPaths} path(s) and ${result.removedRegistryRows} registry row(s), freed ${formatBytes(result.freedBytes)}`)
+      for (const e of result.errors) logger.error(`  Error: ${e.target}: ${e.error}`)
+      if (result.errors.length > 0) process.exitCode = 1
+    })
+
+  program
     .command("obs")
     .description("Show observability stats for model serving")
     .option("--json", "Emit JSON")

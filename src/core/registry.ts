@@ -75,7 +75,7 @@ export class Registry {
     const existing = this.db.query(`SELECT id FROM models WHERE source = $1 AND source_id = $2`).get(model.source, model.sourceId) as { id: string } | null
     if (existing) {
       this.db.run(
-        `UPDATE models SET name=$1, path=$2, size_bytes=$3, format=$4, quantization=$5, engine=$6, status=$7, metadata=$8, updated_at=$9 WHERE id=$10`,
+        `UPDATE models SET name=$1, path=$2, size_bytes=$3, format=$4, quantization=$5, engine=$6, status=CASE WHEN status = 'serving' THEN status ELSE $7 END, metadata=$8, updated_at=$9 WHERE id=$10`,
         [model.name, model.path, model.sizeBytes, model.format, model.quantization, model.engine, model.status, JSON.stringify(model.metadata), model.updatedAt, existing.id]
       )
     } else {
@@ -94,7 +94,7 @@ export class Registry {
         const existing = this.db.query(`SELECT id FROM models WHERE source = $1 AND source_id = $2`).get(m.source, m.sourceId) as { id: string } | null
         if (existing) {
           this.db.run(
-            `UPDATE models SET name=$1, path=$2, size_bytes=$3, format=$4, quantization=$5, engine=$6, status=$7, metadata=$8, updated_at=$9 WHERE id=$10`,
+            `UPDATE models SET name=$1, path=$2, size_bytes=$3, format=$4, quantization=$5, engine=$6, status=CASE WHEN status = 'serving' THEN status ELSE $7 END, metadata=$8, updated_at=$9 WHERE id=$10`,
             [m.name, m.path, m.sizeBytes, m.format, m.quantization, m.engine, m.status, JSON.stringify(m.metadata), m.updatedAt, existing.id]
           )
           updated++
@@ -157,6 +157,38 @@ export class Registry {
       this.db.run(`DELETE FROM models WHERE id = $1`, [id])
       return true
     }
+  }
+
+  /** Delete rows for a source that are not in keepIds (rows the scanner no longer reports). */
+  deleteBySourceExcept(source: string, keepIds: string[]): number {
+    const keep = new Set(keepIds)
+    const rows = this.db.query(`SELECT id FROM models WHERE source = ?`).all(source) as { id: string }[]
+    const stale = rows.filter((r) => !keep.has(r.id))
+    const stmt = this.db.prepare(`DELETE FROM models WHERE id = ?`)
+    this.db.transaction(() => stale.forEach((r) => stmt.run(r.id)))()
+    return stale.length
+  }
+
+  /**
+   * Make status agree with live server processes: rows with a live process become
+   * serving; serving rows without one become stopped. Other statuses are left alone.
+   */
+  reconcileServing(liveModelIds: string[]): number {
+    const live = new Set(liveModelIds)
+    const rows = this.db.query(`SELECT id, status FROM models WHERE status IN ('serving', 'discovered', 'stopped')`).all() as { id: string; status: string }[]
+    const stmt = this.db.prepare(`UPDATE models SET status = ?, updated_at = ? WHERE id = ?`)
+    const now = new Date().toISOString()
+    let changed = 0
+    this.db.transaction(() => {
+      for (const r of rows) {
+        const want = live.has(r.id) ? "serving" : r.status === "serving" ? "stopped" : null
+        if (want && want !== r.status) {
+          stmt.run(want, now, r.id)
+          changed++
+        }
+      }
+    })()
+    return changed
   }
 
   deleteBySource(source: string): number {

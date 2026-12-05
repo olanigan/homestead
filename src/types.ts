@@ -1,4 +1,4 @@
-export type ModelSource = "ollama" | "hf-hub" | "gguf-file" | "mlx" | "engine-probe" | "imported" | "modal" | "deepseek" | "openrouter" | "remote"
+export type ModelSource = "ollama" | "hf-hub" | "gguf-file" | "lm-studio" | "mlx" | "engine-probe" | "imported" | "modal" | "deepseek" | "openrouter" | "remote"
 
 export type ModelFormat = "gguf" | "safetensors" | "mlx" | "pt" | "pth" | "onnx" | "aimodel" | "unknown"
 
