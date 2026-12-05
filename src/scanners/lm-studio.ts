@@ -2,7 +2,8 @@ import { statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { ModelRecord } from "../types.js"
-import { findGgufFiles, detectQuantFromPath } from "./gguf-file.js"
+import { findGgufFiles } from "./gguf-file.js"
+import { detectQuant } from "../core/quant.js"
 
 /** LM Studio's model store: <publisher>/<repo>/<file>.gguf */
 export const LMSTUDIO_MODELS_DIR = join(homedir(), ".lmstudio", "models")
@@ -29,7 +30,7 @@ export async function scanLmStudio(dir: string = LMSTUDIO_MODELS_DIR): Promise<M
       path: filepath,
       sizeBytes: size,
       format: "gguf",
-      quantization: detectQuantFromPath(filepath),
+      quantization: detectQuant(filepath),
       engine: "llama.cpp",
       status: "discovered",
       metadata: {

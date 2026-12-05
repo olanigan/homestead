@@ -119,7 +119,7 @@ describe("TPS Tuning & Benchmarking", () => {
       expect(argv).toContain("--threads")
       expect(Number(argv[argv.indexOf("--threads") + 1])).toBeGreaterThan(0)
       expect(argv).toContain("-ngl")
-      expect(argv[argv.indexOf("-ngl") + 1]).toBe("4") // Extracted from Q4_K_M
+      expect(argv[argv.indexOf("-ngl") + 1]).toBe("99")
     })
 
     it("applies custom ServeOptions (threads, batchSize, ubatchSize, flashAttn, cacheTypeK, cacheTypeV, parallel, draftModel)", () => {

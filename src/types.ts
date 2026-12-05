@@ -27,7 +27,7 @@ export interface ModelRecord {
 export interface ServeOptions {
   detach?: boolean
   threads?: number
-  gpuLayers?: number
+  gpuLayers?: number | "all"
   batchSize?: number
   ubatchSize?: number
   flashAttn?: boolean

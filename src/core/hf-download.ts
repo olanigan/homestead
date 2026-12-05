@@ -10,6 +10,63 @@ export interface GgufFile {
   isMmproj: boolean
 }
 
+export interface GgufVariant {
+  name: string
+  files: GgufFile[]
+  totalSize: number
+  shardCount: number
+}
+
+const SHARD_PATTERN = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i
+
+export function groupGgufVariants(files: GgufFile[]): GgufVariant[] {
+  const baseFiles = files.filter((f) => !f.isMmproj)
+  const shardGroups = new Map<string, Array<{ file: GgufFile; index: number }>>()
+  const variants: GgufVariant[] = []
+  const order: Array<{ kind: "shard"; key: string } | { kind: "single"; file: GgufFile }> = []
+
+  for (const file of baseFiles) {
+    const match = file.path.match(SHARD_PATTERN)
+    if (match) {
+      const prefix = match[1]!
+      const index = parseInt(match[2]!, 10)
+      let group = shardGroups.get(prefix)
+      if (!group) {
+        group = []
+        shardGroups.set(prefix, group)
+        order.push({ kind: "shard", key: prefix })
+      }
+      group.push({ file, index })
+    } else {
+      order.push({ kind: "single", file })
+    }
+  }
+
+  for (const item of order) {
+    if (item.kind === "single") {
+      variants.push({
+        name: item.file.path,
+        files: [item.file],
+        totalSize: item.file.size,
+        shardCount: 1,
+      })
+    } else {
+      const group = shardGroups.get(item.key)!
+      group.sort((a, b) => a.index - b.index)
+      const sortedFiles = group.map((g) => g.file)
+      const totalSize = sortedFiles.reduce((sum, f) => sum + f.size, 0)
+      variants.push({
+        name: `${item.key}.gguf`,
+        files: sortedFiles,
+        totalSize,
+        shardCount: sortedFiles.length,
+      })
+    }
+  }
+
+  return variants
+}
+
 export async function listGgufFiles(
   repo: string,
   token?: string
@@ -42,13 +99,19 @@ export function autoSelectMmproj(
 
   for (const f of selected) {
     if (f.isMmproj) continue
-    const baseName = f.path.split("/").pop()
-    const mmprojName = `mmproj-${baseName}`
-    if (selectedNames.has(mmprojName)) continue
-    const match = all.find((a) => a.path.split("/").pop() === mmprojName)
-    if (match) {
-      result.push(match)
-      selectedNames.add(mmprojName)
+    const baseName = f.path.split("/").pop() ?? ""
+    const candidateNames = [`mmproj-${baseName}`]
+    const shardMatch = baseName.match(SHARD_PATTERN)
+    if (shardMatch) {
+      candidateNames.push(`mmproj-${shardMatch[1]!}.gguf`)
+    }
+    for (const mmprojName of candidateNames) {
+      if (selectedNames.has(mmprojName)) continue
+      const match = all.find((a) => a.path.split("/").pop() === mmprojName)
+      if (match) {
+        result.push(match)
+        selectedNames.add(mmprojName)
+      }
     }
   }
   return result
@@ -119,14 +182,21 @@ export async function pullGguf(
     return
   }
 
-  const baseFiles = files.filter((f) => !f.isMmproj)
+  const variants = groupGgufVariants(files)
   const mmprojFiles = files.filter((f) => f.isMmproj)
 
   console.log(`\n  GGUF files in ${repo}:\n`)
   console.log(`  ${"FILE".padEnd(60)} ${"SIZE".padEnd(12)}`)
   console.log(`  ${"─".repeat(60)} ${"─".repeat(12)}`)
 
-  for (const f of [...baseFiles, ...mmprojFiles]) {
+  for (const v of variants) {
+    const base = v.name.split("/").pop() ?? v.name
+    const label = v.shardCount > 1 ? `${base} (${v.shardCount} shards)` : base
+    const displayName = label.length > 58 ? label.slice(0, 55) + "..." : label
+    const sizeStr = formatBytes(v.totalSize)
+    console.log(`  ${displayName.padEnd(60)} ${sizeStr.padEnd(12)}`)
+  }
+  for (const f of mmprojFiles) {
     const name = f.path.split("/").pop() ?? f.path
     const displayName = name.length > 58 ? name.slice(0, 55) + "..." : name
     const sizeStr = formatBytes(f.size)
@@ -139,33 +209,36 @@ export async function pullGguf(
 
   if (opts?.file) {
     const pattern = opts.file.toLowerCase()
-    selected = baseFiles.filter((f) => {
-      const name = (f.path.split("/").pop() ?? "").toLowerCase()
-      if (pattern.includes("*")) {
-        return name.includes(pattern.replace(/\*/g, "").replace(/\.(gguf)$/g, ""))
-      }
-      return name.includes(pattern)
+    const needle = pattern.includes("*")
+      ? pattern.replace(/\*/g, "").replace(/\.(gguf)$/g, "")
+      : pattern
+    const matchedVariants = variants.filter((v) => {
+      const variantName = (v.name.split("/").pop() ?? "").toLowerCase()
+      if (variantName.includes(needle)) return true
+      return v.files.some((f) => (f.path.split("/").pop() ?? "").toLowerCase().includes(needle))
     })
+    selected = matchedVariants.flatMap((v) => v.files)
     if (selected.length === 0) {
       console.log(`  No files matched "${opts.file}".`)
       return
     }
-  } else if (baseFiles.length === 1) {
-    selected = [baseFiles[0]!]
+  } else if (variants.length === 1) {
+    selected = variants[0]!.files
   } else {
     console.log()
-    for (let i = 0; i < baseFiles.length; i++) {
-      const f = baseFiles[i]!
-      const name = f.path.split("/").pop() ?? f.path
-      console.log(`  [${i + 1}] ${name} (${formatBytes(f.size)})`)
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i]!
+      const name = v.name.split("/").pop() ?? v.name
+      const shardSuffix = v.shardCount > 1 ? ` (${v.shardCount} shards)` : ""
+      console.log(`  [${i + 1}] ${name}${shardSuffix} (${formatBytes(v.totalSize)})`)
     }
-    const choice = await prompt(`  Select file [1-${baseFiles.length}]: `)
+    const choice = await prompt(`  Select file [1-${variants.length}]: `)
     const idx = parseInt(choice, 10) - 1
-    if (isNaN(idx) || idx < 0 || idx >= baseFiles.length) {
+    if (isNaN(idx) || idx < 0 || idx >= variants.length) {
       console.log("  Invalid selection.")
       return
     }
-    selected = [baseFiles[idx]!]
+    selected = variants[idx]!.files
   }
 
   const downloadList = autoSelectMmproj(selected, files)

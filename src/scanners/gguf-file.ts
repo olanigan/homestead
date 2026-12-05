@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import type { ModelRecord } from "../types.js"
 import { readGgufHeader, readGgufMetadata, estimateParameterCount } from "../core/gguf.js"
+import { detectQuant } from "../core/quant.js"
 
 interface SearchPath {
   path: string
@@ -37,8 +38,7 @@ export function findGgufFiles(dir: string, maxDepth = 3): string[] {
 }
 
 export function detectQuantFromPath(filepath: string): string | null {
-  const match = filepath.match(/Q\d+_\w+|q\d+_\w+|fp16|f16|fp32|f32|BF16|bf16/i)
-  return match ? match[0].toUpperCase() : null
+  return detectQuant(filepath)
 }
 
 function nameFromPath(filepath: string): string {
@@ -95,6 +95,14 @@ export async function scanGgufFiles(): Promise<ModelRecord[]> {
           ...(meta?.architecture != null && { architecture: meta.architecture }),
           ...(meta?.file_type != null && { file_type: meta.file_type }),
           ...(meta?.name != null && { gguf_name: meta.name }),
+          ...(meta?.block_count != null && { block_count: meta.block_count }),
+          ...(meta?.head_count != null && { head_count: meta.head_count }),
+          ...(meta?.head_count_kv != null && { head_count_kv: meta.head_count_kv }),
+          ...(meta?.key_length != null && { key_length: meta.key_length }),
+          ...(meta?.value_length != null && { value_length: meta.value_length }),
+          ...(meta?.embedding_length != null && { embedding_length: meta.embedding_length }),
+          ...(meta?.expert_count != null && { expert_count: meta.expert_count }),
+          ...(meta?.expert_used_count != null && { expert_used_count: meta.expert_used_count }),
           ...(parameterCount != null && { parameter_count: parameterCount }),
         },
         discoveredAt: now,

@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import type { ModelRecord } from "../types.js"
 import { readGgufHeader, readGgufMetadata, estimateParameterCount } from "../core/gguf.js"
+import { detectQuant } from "../core/quant.js"
 
 interface HfModelRef {
   org: string
@@ -76,10 +77,37 @@ function determineTags(ref: HfModelRef, ggufFiles: Array<{ path: string }>): str
 
 function detectQuantGguf(files: Array<{ name: string }>): string | null {
   for (const f of files) {
-    const match = f.name.match(/Q\d+_\w+|q\d+_\w+|fp16|f16|fp32|f32|BF16|bf16/i)
-    if (match) return match[0].toUpperCase()
+    if (f.name.toLowerCase().startsWith("mmproj-")) continue
+    const q = detectQuant(f.name)
+    if (q) return q
+  }
+  for (const f of files) {
+    const q = detectQuant(f.name)
+    if (q) return q
   }
   return null
+}
+
+const SHARD_SUFFIX_RE = /-(\d{5})-of-(\d{5})\.gguf$/i
+
+function pickPrimaryGgufPath(ggufFiles: Array<{ path: string }>): string | null {
+  const nonMmproj = ggufFiles.filter((f) => !f.path.toLowerCase().includes("mmproj"))
+  if (nonMmproj.length === 0) return null
+
+  const sorted = [...nonMmproj].sort((a, b) => a.path.localeCompare(b.path))
+  const firstShard = sorted.find((f) => /-00001-of-\d{5}\.gguf$/i.test(f.path))
+  if (firstShard) return firstShard.path
+
+  const nonSharded = sorted.find((f) => !SHARD_SUFFIX_RE.test(f.path))
+  if (nonSharded) return nonSharded.path
+
+  // Only non-00001 shards present: pick the lowest shard index.
+  sorted.sort((a, b) => {
+    const ai = parseInt(a.path.match(SHARD_SUFFIX_RE)?.[1] ?? "99999", 10)
+    const bi = parseInt(b.path.match(SHARD_SUFFIX_RE)?.[1] ?? "99999", 10)
+    return ai - bi || a.path.localeCompare(b.path)
+  })
+  return sorted[0]?.path ?? null
 }
 
 function parseHfHub(): HfModelRef[] {
@@ -173,7 +201,7 @@ export function resolveHfGgufPath(modelDir: string): string | null {
     const ggufFiles = walkDir(snapDir).filter(
       (f) => f.name.toLowerCase().endsWith(".gguf") && !f.path.includes("mmproj")
     )
-    return ggufFiles[0]?.path ?? null
+    return pickPrimaryGgufPath(ggufFiles)
   }
 
   const refsDir = join(modelDir, "refs")
@@ -223,7 +251,7 @@ export async function scanHfHub(): Promise<ModelRecord[]> {
     if (tags.includes("vocab")) continue
 
     const modelPath = ref.detectedFormat === "gguf"
-      ? (ggufFiles.find((f) => !f.path.includes("mmproj"))?.path ?? ggufFiles[0]?.path ?? ref.path)
+      ? (pickPrimaryGgufPath(ggufFiles) ?? ggufFiles[0]?.path ?? ref.path)
       : ref.path
 
     const ggufMeta = ref.detectedFormat === "gguf" && modelPath ? readGgufMetadata(modelPath) : null
@@ -254,6 +282,14 @@ export async function scanHfHub(): Promise<ModelRecord[]> {
         ...(ggufMeta?.architecture != null && { architecture: ggufMeta.architecture }),
         ...(ggufMeta?.file_type != null && { file_type: ggufMeta.file_type }),
         ...(ggufMeta?.name != null && { gguf_name: ggufMeta.name }),
+        ...(ggufMeta?.block_count != null && { block_count: ggufMeta.block_count }),
+        ...(ggufMeta?.head_count != null && { head_count: ggufMeta.head_count }),
+        ...(ggufMeta?.head_count_kv != null && { head_count_kv: ggufMeta.head_count_kv }),
+        ...(ggufMeta?.key_length != null && { key_length: ggufMeta.key_length }),
+        ...(ggufMeta?.value_length != null && { value_length: ggufMeta.value_length }),
+        ...(ggufMeta?.embedding_length != null && { embedding_length: ggufMeta.embedding_length }),
+        ...(ggufMeta?.expert_count != null && { expert_count: ggufMeta.expert_count }),
+        ...(ggufMeta?.expert_used_count != null && { expert_used_count: ggufMeta.expert_used_count }),
         ...(parameterCount != null && { parameter_count: parameterCount }),
       },
       discoveredAt: now,
