@@ -42,6 +42,12 @@ export function resolveProviderApiKey(provider: "deepseek" | "openrouter" | "mod
   if (norm === "openrouter" && process.env.OPENROUTER_API_KEY) {
     return process.env.OPENROUTER_API_KEY.trim()
   }
+  if (norm === "modal") {
+    const modalKey = process.env.MODAL_API_KEY || process.env.MODAL_PROXY_TOKEN
+    if (modalKey && modalKey.trim()) {
+      return modalKey.trim()
+    }
+  }
   if (process.env[`${norm.toUpperCase()}_API_KEY`]) {
     return process.env[`${norm.toUpperCase()}_API_KEY`]!.trim()
   }
@@ -61,6 +67,16 @@ export function resolveProviderApiKey(provider: "deepseek" | "openrouter" | "mod
       if (norm === "openrouter" && orKey) {
         return orKey.trim()
       }
+      if (norm === "modal") {
+        const modalKey =
+          parsed["modal_api_key"] ||
+          parsed["MODAL_API_KEY"] ||
+          parsed["modal_proxy_token"] ||
+          parsed["MODAL_PROXY_TOKEN"]
+        if (modalKey) {
+          return modalKey.trim()
+        }
+      }
       const genericKey = parsed[`${norm}_api_key`]
       if (genericKey) {
         return genericKey.trim()
@@ -74,6 +90,16 @@ export function resolveProviderApiKey(provider: "deepseek" | "openrouter" | "mod
     try {
       const content = readFileSync(homesteadCredsPath, "utf8")
       const parsed = parseSimpleYaml(content)
+      if (norm === "modal") {
+        const modalKey =
+          parsed["modal_api_key"] ||
+          parsed["MODAL_API_KEY"] ||
+          parsed["modal_proxy_token"] ||
+          parsed["MODAL_PROXY_TOKEN"]
+        if (modalKey) {
+          return modalKey.trim()
+        }
+      }
       const hsKey = parsed[`${norm}_api_key`] || parsed[`${norm.toUpperCase()}_API_KEY`]
       if (hsKey) {
         return hsKey.trim()

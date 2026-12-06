@@ -1,8 +1,11 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test"
-import { ModalEngineAdapter } from "../../src/engines/modal.js"
+import { ModalEngineAdapter, ModalAuthError, resolveModalAuthHeaders } from "../../src/engines/modal.js"
 import { EngineManager, runningProcesses } from "../../src/engines/index.js"
 import { proxyToEngine, resolveProxyUrl } from "../../src/provider/proxy.js"
 import { ensureServingProcess } from "../../src/provider/serve-model.js"
+import { resolveProviderApiKey } from "../../src/core/credentials.js"
+import { discoverAll } from "../../src/core/scanner.js"
+import { runBenchmarkStream } from "../../src/benchmarks/service.js"
 import { Registry } from "../../src/core/registry.js"
 import type { ModelRecord, ServingProcess } from "../../src/types.js"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -273,6 +276,189 @@ describe("Proxy & Remote Serving Wiring", () => {
       expect(result2.error).toBeUndefined()
       expect(result2.proc).toBe(result1.proc)
     } finally {
+      registry.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("Modal Auth, Healthcheck, Model Name, Benchmark & Discovery Wiring", () => {
+  afterEach(() => {
+    runningProcesses.clear()
+  })
+
+  test("resolveProviderApiKey('modal') reads MODAL_PROXY_TOKEN and respects MODAL_API_KEY precedence", () => {
+    const prevApiKey = process.env.MODAL_API_KEY
+    const prevProxyToken = process.env.MODAL_PROXY_TOKEN
+
+    try {
+      delete process.env.MODAL_API_KEY
+      process.env.MODAL_PROXY_TOKEN = "proxy-secret-token-123"
+      expect(resolveProviderApiKey("modal")).toBe("proxy-secret-token-123")
+      expect(resolveModalAuthHeaders()).toEqual({ Authorization: "Bearer proxy-secret-token-123" })
+
+      process.env.MODAL_API_KEY = "api-key-override-456"
+      expect(resolveProviderApiKey("modal")).toBe("api-key-override-456")
+      expect(resolveModalAuthHeaders()).toEqual({ Authorization: "Bearer api-key-override-456" })
+
+      const modelWithMetaKey = makeModel({ metadata: { apiKey: "meta-key-789" } })
+      expect(resolveModalAuthHeaders(modelWithMetaKey)).toEqual({ Authorization: "Bearer meta-key-789" })
+    } finally {
+      if (prevApiKey !== undefined) process.env.MODAL_API_KEY = prevApiKey
+      else delete process.env.MODAL_API_KEY
+      if (prevProxyToken !== undefined) process.env.MODAL_PROXY_TOKEN = prevProxyToken
+      else delete process.env.MODAL_PROXY_TOKEN
+    }
+  })
+
+  test("weightInit() and probeEndpointHealth() send Authorization Bearer token and model.name (not modal- prefixed id)", async () => {
+    const prevApiKey = process.env.MODAL_API_KEY
+    const prevProxyToken = process.env.MODAL_PROXY_TOKEN
+    delete process.env.MODAL_API_KEY
+    process.env.MODAL_PROXY_TOKEN = "modal-test-bearer-xyz"
+
+    let healthAuthHeader: string | null = null
+    let warmupAuthHeader: string | null = null
+    let warmupRequestModel: string | null = null
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          healthAuthHeader = req.headers.get("authorization")
+          if (healthAuthHeader !== "Bearer modal-test-bearer-xyz") {
+            return new Response("Unauthorized", { status: 401 })
+          }
+          return new Response("ok", { status: 200 })
+        }
+        if (url.pathname === "/v1/chat/completions") {
+          warmupAuthHeader = req.headers.get("authorization")
+          const body = (await req.json()) as { model?: string }
+          warmupRequestModel = body.model ?? null
+          return new Response(JSON.stringify({ choices: [{ message: { content: "pong" } }] }), {
+            headers: { "Content-Type": "application/json" },
+          })
+        }
+        return new Response("Not Found", { status: 404 })
+      },
+    })
+
+    try {
+      const endpoint = `http://127.0.0.1:${server.port}/v1`
+      const adapter = new ModalEngineAdapter(endpoint)
+      const model = makeModel({
+        id: "modal-qwen4-35b-a3b",
+        name: "qwen4-35b-a3b",
+        path: endpoint,
+        metadata: {
+          modalEndpoint: endpoint,
+          healthcheckTimeoutMs: 5_000,
+          requireHealthcheck: true,
+        },
+      })
+
+      const sp = await adapter.serve(model, server.port)
+      expect(sp.modelId).toBe("modal-qwen4-35b-a3b")
+      expect(healthAuthHeader).toBe("Bearer modal-test-bearer-xyz")
+
+      const elapsed = await adapter.weightInit(model.id, 5_000)
+      expect(elapsed).toBeGreaterThanOrEqual(0)
+      expect(warmupAuthHeader).toBe("Bearer modal-test-bearer-xyz")
+      expect(warmupRequestModel).toBe("qwen4-35b-a3b")
+    } finally {
+      server.stop(true)
+      if (prevApiKey !== undefined) process.env.MODAL_API_KEY = prevApiKey
+      else delete process.env.MODAL_API_KEY
+      if (prevProxyToken !== undefined) process.env.MODAL_PROXY_TOKEN = prevProxyToken
+      else delete process.env.MODAL_PROXY_TOKEN
+    }
+  })
+
+  test("probeEndpointHealth() rejects HTTP 401 as ModalAuthError rather than treating it as healthy", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response("Unauthorized", { status: 401 })
+      },
+    })
+
+    try {
+      const endpoint = `http://127.0.0.1:${server.port}/v1`
+      const adapter = new ModalEngineAdapter(endpoint)
+
+      await expect(adapter.probeEndpointHealth(endpoint, 2_000, {})).rejects.toThrow(ModalAuthError)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("runBenchmarkStream() forwards custom Authorization headers", async () => {
+    let capturedAuth: string | null = null
+    let capturedModel: string | null = null
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        capturedAuth = req.headers.get("authorization")
+        const body = (await req.json()) as { model?: string }
+        capturedModel = body.model ?? null
+
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Hello" } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: " world" } }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join("")
+
+        return new Response(sse, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        })
+      },
+    })
+
+    try {
+      const summary = await runBenchmarkStream({
+        endpoint: `http://127.0.0.1:${server.port}/v1`,
+        modelName: "qwen4-35b-a3b",
+        prompt: "hi",
+        maxTokens: 16,
+        runs: 1,
+        headers: { Authorization: "Bearer bench-token-999" },
+      })
+
+      expect(capturedAuth).toBe("Bearer bench-token-999")
+      expect(capturedModel).toBe("qwen4-35b-a3b")
+      expect(summary.runs.length).toBe(1)
+      expect(summary.totalTokens).toBe(12)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("discoverAll() includes Modal Endpoints scanner when MODAL_MODELS is set", async () => {
+    const prevModalModels = process.env.MODAL_MODELS
+    const dir = mkdtempSync(join(tmpdir(), "homestead-modal-discover-"))
+    const registry = new Registry(join(dir, "models.db"))
+
+    process.env.MODAL_MODELS = JSON.stringify([
+      {
+        name: "qwen4-35b-a3b",
+        endpoint: "https://workspace--qwen4-35b-a3b.modal.run/v1",
+      },
+    ])
+
+    try {
+      const { discover, models } = await discoverAll(registry)
+      expect(discover.scanned.some((s) => s.startsWith("Modal Endpoints (1 models)"))).toBe(true)
+      const modalModel = models.find((m) => m.id === "modal-qwen4-35b-a3b")
+      expect(modalModel).toBeDefined()
+      expect(modalModel?.name).toBe("qwen4-35b-a3b")
+      expect(modalModel?.source).toBe("modal")
+      expect(modalModel?.engine).toBe("modal")
+    } finally {
+      if (prevModalModels !== undefined) process.env.MODAL_MODELS = prevModalModels
+      else delete process.env.MODAL_MODELS
       registry.close()
       rmSync(dir, { recursive: true, force: true })
     }
