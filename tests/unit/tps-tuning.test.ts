@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { mkdtempSync, rmSync } from "node:fs"
 import { createServer, type Server } from "node:http"
 import { getPhysicalCpuCount, LlamaCppAdapter } from "../../src/engines/index.js"
-import { resolveProxyUrl, proxyToEngine } from "../../src/provider/proxy.js"
+import { resolveProxyUrl, proxyToEngine, hasTokenDelta, extractTimings } from "../../src/provider/proxy.js"
 import { globalEmitter } from "../../src/observability/emitter.js"
 import type { ModelRecord, ServeOptions } from "../../src/types.js"
 import type { ResponsePayload } from "../../src/observability/types.js"
@@ -30,6 +30,56 @@ describe("TPS Tuning & Benchmarking", () => {
           const parsed = JSON.parse(body)
           if (parsed.stream) isStream = true
         } catch {}
+
+        if (req.url === "/v1/chat/completions/delayed-role" || req.url === "/chat/completions/delayed-role") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          })
+          // Role-only chunk arrives immediately; real token arrives 35ms later with llama-server timings
+          res.write(`data: ${JSON.stringify({ id: "r0", choices: [{ delta: { role: "assistant" } }] })}\n\n`)
+          setTimeout(() => {
+            res.write(`data: ${JSON.stringify({ id: "r1", choices: [{ delta: { content: "Delayed" } }] })}\n\n`)
+            res.write(
+              `data: ${JSON.stringify({
+                id: "r2",
+                choices: [],
+                usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+                timings: {
+                  prompt_n: 40,
+                  prompt_ms: 12.4,
+                  prompt_per_second: 3225.81,
+                  predicted_n: 20,
+                  predicted_per_second: 98.76,
+                },
+              })}\n\n`
+            )
+            res.write("data: [DONE]\n\n")
+            res.end()
+          }, 35)
+          return
+        }
+
+        if (req.url === "/v1/chat/completions/with-timings" || req.url === "/chat/completions/with-timings") {
+          res.writeHead(200, { "Content-Type": "application/json" })
+          res.end(
+            JSON.stringify({
+              id: "chatcmpl-timings-test",
+              object: "chat.completion",
+              choices: [{ message: { role: "assistant", content: "Timings test." } }],
+              usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 },
+              timings: {
+                prompt_n: 30,
+                prompt_ms: 8.5,
+                prompt_per_second: 3529.41,
+                predicted_n: 15,
+                predicted_per_second: 112.5,
+              },
+            })
+          )
+          return
+        }
 
         if (isStream) {
           res.writeHead(200, {
@@ -248,6 +298,90 @@ describe("TPS Tuning & Benchmarking", () => {
       expect(payload.completion_tps).toBeGreaterThan(0)
 
       spy.mockRestore()
+    })
+
+    it("skips role-only SSE chunks for TTFT and prefers llama-server timings in streaming responses", async () => {
+      const spy = spyOn(globalEmitter, "response")
+
+      const res = await proxyToEngine(`http://127.0.0.1:${mockPort}`, "/chat/completions/delayed-role", {
+        model: "test-model",
+        messages: [{ role: "user", content: "Hello with role delta" }],
+        stream: true,
+      })
+
+      expect(res.status).toBe(200)
+      const reader = res.body!.getReader()
+      while (true) {
+        const { done } = await reader.read()
+        if (done) break
+      }
+
+      expect(spy).toHaveBeenCalled()
+      const lastCall = spy.mock.calls[spy.mock.calls.length - 1]
+      const payload = lastCall[4] as ResponsePayload
+
+      expect(payload.ttft_ms).toBeGreaterThanOrEqual(25)
+      expect(payload.prompt_tps).toBe(3225.81)
+      expect(payload.completion_tps).toBe(98.76)
+      expect(payload.input_tokens).toBe(40)
+      expect(payload.output_tokens).toBe(20)
+
+      spy.mockRestore()
+    })
+
+    it("prefers llama-server timings in non-streaming responses", async () => {
+      const spy = spyOn(globalEmitter, "response")
+
+      const res = await proxyToEngine(`http://127.0.0.1:${mockPort}`, "/chat/completions/with-timings", {
+        model: "test-model",
+        messages: [{ role: "user", content: "Hello non-streaming timings" }],
+        stream: false,
+      })
+
+      expect(res.status).toBe(200)
+      await res.json()
+
+      expect(spy).toHaveBeenCalled()
+      const lastCall = spy.mock.calls[spy.mock.calls.length - 1]
+      const payload = lastCall[4] as ResponsePayload
+
+      expect(payload.ttft_ms).toBe(8.5)
+      expect(payload.prompt_tps).toBe(3529.41)
+      expect(payload.completion_tps).toBe(112.5)
+
+      spy.mockRestore()
+    })
+  })
+
+  describe("proxy.ts pure helpers (hasTokenDelta, extractTimings)", () => {
+    it("hasTokenDelta distinguishes empty/role-only deltas from content and reasoning_content", () => {
+      expect(hasTokenDelta(`data: ${JSON.stringify({ choices: [{ delta: { role: "assistant" } }] })}`)).toBe(false)
+      expect(hasTokenDelta(`data: ${JSON.stringify({ choices: [{ delta: {} }] })}`)).toBe(false)
+      expect(hasTokenDelta(`data: ${JSON.stringify({ choices: [{ delta: { content: "" } }] })}`)).toBe(false)
+      expect(hasTokenDelta("data: [DONE]")).toBe(false)
+      expect(hasTokenDelta(`data: ${JSON.stringify({ choices: [{ delta: { content: "Hi" } }] })}`)).toBe(true)
+      expect(hasTokenDelta(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Let me think" } }] })}`)).toBe(true)
+    })
+
+    it("extractTimings parses timings from objects and SSE tail strings", () => {
+      expect(
+        extractTimings({
+          timings: { prompt_per_second: 1200.5, predicted_per_second: 85.2, prompt_ms: 10.1 },
+        })
+      ).toEqual({ prompt_per_second: 1200.5, predicted_per_second: 85.2, prompt_ms: 10.1 })
+
+      const sseTail =
+        `data: {"choices":[{"delta":{"content":"ok"}}]}\n\n` +
+        `data: {"choices":[],"timings":{"prompt_per_second":2500.25,"predicted_per_second":75.5,"prompt_n":10,"predicted_n":5}}\n\n` +
+        `data: [DONE]\n\n`
+      expect(extractTimings(sseTail)).toEqual({
+        prompt_per_second: 2500.25,
+        predicted_per_second: 75.5,
+        prompt_n: 10,
+        predicted_n: 5,
+      })
+
+      expect(extractTimings("data: [DONE]\n\n")).toBeUndefined()
     })
   })
 
