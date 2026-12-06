@@ -106,6 +106,18 @@ describe("groupGgufVariants", () => {
     expect(variants[1]!.name).toBe("Q8_0/model.gguf")
     expect(variants[1]!.totalSize).toBe(400)
   })
+
+  test("excludes auxiliary MTP draft heads, mmproj, and vocab files from runnable variants", () => {
+    const files = [
+      gguf("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 200),
+      gguf("Qwen4-35B-A3B-mmproj-F16.gguf", 100),
+      gguf("tokenizer-Qwen4.gguf", 50),
+      gguf("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf", 32000),
+    ]
+    const variants = groupGgufVariants(files)
+    expect(variants).toHaveLength(1)
+    expect(variants[0]!.name).toBe("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf")
+  })
 })
 
 describe("resolveHfGgufPath shard ordering", () => {

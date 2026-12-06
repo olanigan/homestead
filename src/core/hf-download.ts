@@ -21,8 +21,21 @@ export interface GgufVariant {
 
 const SHARD_PATTERN = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i
 
+/**
+ * Auxiliary GGUF files (vision projectors, MTP draft heads, vocab-only files)
+ * are companion assets, not standalone runnable model variants.
+ */
+export function isAuxiliaryGguf(filePath: string): boolean {
+  const lower = filePath.toLowerCase()
+  const base = lower.split("/").pop() ?? lower
+  if (base.startsWith("mmproj-") || base.includes("-mmproj") || lower.includes("/mmproj/")) return true
+  if (base.startsWith("mtp-") || lower.startsWith("mtp/") || lower.includes("/mtp/")) return true
+  if (base.startsWith("tokenizer-") || base.startsWith("vocab-")) return true
+  return false
+}
+
 export function groupGgufVariants(files: GgufFile[]): GgufVariant[] {
-  const baseFiles = files.filter((f) => !f.isMmproj)
+  const baseFiles = files.filter((f) => !f.isMmproj && !isAuxiliaryGguf(f.path))
   const shardGroups = new Map<string, Array<{ file: GgufFile; index: number }>>()
   const variants: GgufVariant[] = []
   const order: Array<{ kind: "shard"; key: string } | { kind: "single"; file: GgufFile }> = []
