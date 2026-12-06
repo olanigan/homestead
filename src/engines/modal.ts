@@ -10,7 +10,26 @@ import type {
 } from "../types.js"
 import { globalEmitter } from "../observability/emitter.js"
 import { addServer, removeServer } from "../core/server-state.js"
+import { resolveProviderApiKey } from "../core/credentials.js"
 import { runningProcesses } from "./state.js"
+
+export class ModalAuthError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "ModalAuthError"
+  }
+}
+
+export function resolveModalAuthHeaders(model?: ModelRecord): Record<string, string> {
+  const metaKey =
+    (typeof model?.metadata?.apiKey === "string" && model.metadata.apiKey.trim()) ||
+    (typeof model?.metadata?.api_key === "string" && model.metadata.api_key.trim()) ||
+    null
+
+  const token = metaKey || resolveProviderApiKey("modal")
+  if (!token) return {}
+  return { Authorization: `Bearer ${token}` }
+}
 
 interface SpawnedModalProcess {
   process: ChildProcess
@@ -26,6 +45,8 @@ export class ModalEngineAdapter implements EngineAdapter {
 
   private defaultEndpoint: string | null = null
   private spawnedProcesses = new Map<string, SpawnedModalProcess>()
+  private modelNames = new Map<string, string>()
+  private servedModels = new Map<string, ModelRecord>()
 
   constructor(defaultEndpoint?: string) {
     this.defaultEndpoint =
@@ -91,6 +112,9 @@ export class ModalEngineAdapter implements EngineAdapter {
   }
 
   async serve(model: ModelRecord, port?: number, opts?: ServeOptions): Promise<ServingProcess> {
+    this.modelNames.set(model.id, model.name)
+    this.servedModels.set(model.id, model)
+
     const existing = runningProcesses.get(model.id)
     if (existing) return existing
 
@@ -114,15 +138,20 @@ export class ModalEngineAdapter implements EngineAdapter {
       )
     }
 
-    // Healthcheck / warmup probe with timeout (allowing cold start)
-    const timeoutMs = typeof model.metadata?.healthcheckTimeoutMs === "number" ? model.metadata.healthcheckTimeoutMs : 15_000
+    // Healthcheck / warmup probe with timeout (allowing cold start up to 300s)
+    const rawTimeout =
+      typeof model.metadata?.healthcheckTimeoutMs === "number" ? model.metadata.healthcheckTimeoutMs : 15_000
+    const timeoutMs = Math.min(Math.max(rawTimeout, 100), 300_000)
+    const authHeaders = resolveModalAuthHeaders(model)
     if (model.metadata?.skipHealthcheck !== true) {
       try {
-        await this.probeEndpointHealth(resolvedEndpoint, Math.min(timeoutMs, 30_000))
+        await this.probeEndpointHealth(resolvedEndpoint, timeoutMs, authHeaders)
       } catch (err) {
-        // Cold starts or custom auth on Modal might not immediately answer /health, but log and proceed if configured
-        if (model.metadata?.requireHealthcheck === true) {
-          throw new Error(`Modal endpoint health check failed for ${resolvedEndpoint}: ${err}`)
+        // Fail fast on auth errors; otherwise proceed on cold start unless requireHealthcheck is true
+        if (err instanceof ModalAuthError || model.metadata?.requireHealthcheck === true) {
+          throw new Error(
+            `Modal endpoint health check failed for ${resolvedEndpoint}: ${err instanceof Error ? err.message : String(err)}`
+          )
         }
       }
     }
@@ -171,6 +200,8 @@ export class ModalEngineAdapter implements EngineAdapter {
     }
 
     runningProcesses.delete(process.modelId)
+    this.modelNames.delete(process.modelId)
+    this.servedModels.delete(process.modelId)
     removeServer(process.modelId)
 
     const existing = globalEmitter.getDb().getActiveSessionByModel(process.modelId)
@@ -206,7 +237,10 @@ export class ModalEngineAdapter implements EngineAdapter {
 
     if (this.defaultEndpoint) {
       try {
-        const res = await fetch(`${this.defaultEndpoint}/health`, { signal: AbortSignal.timeout(3000) })
+        const res = await fetch(`${this.defaultEndpoint}/health`, {
+          headers: resolveModalAuthHeaders(),
+          signal: AbortSignal.timeout(3000),
+        })
         if (res.ok) {
           healthy = true
         }
@@ -313,6 +347,10 @@ export class ModalEngineAdapter implements EngineAdapter {
     return discovered
   }
 
+  private resolveServedModelName(modelId: string): string {
+    return this.modelNames.get(modelId) ?? modelId.replace(/^modal-/, "")
+  }
+
   async *streamChat(
     modelId: string,
     messages: Array<{ role: string; content: string }>,
@@ -321,8 +359,11 @@ export class ModalEngineAdapter implements EngineAdapter {
     const sp = runningProcesses.get(modelId)
     if (!sp) throw new Error(`Modal engine process not serving for model ${modelId}`)
 
+    const servedModelName = this.resolveServedModelName(modelId)
+    const authHeaders = resolveModalAuthHeaders(this.servedModels.get(modelId))
+
     const body = {
-      model: modelId,
+      model: servedModelName,
       messages,
       stream: true,
       max_tokens: opts.maxTokens ?? 2048,
@@ -336,7 +377,10 @@ export class ModalEngineAdapter implements EngineAdapter {
 
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+      },
       body: JSON.stringify(body),
     })
 
@@ -377,29 +421,39 @@ export class ModalEngineAdapter implements EngineAdapter {
     }
   }
 
-  async weightInit(modelId: string): Promise<number> {
+  async weightInit(modelId: string, timeoutMs = 300_000): Promise<number> {
     const sp = runningProcesses.get(modelId)
     if (!sp) throw new Error(`Modal engine process not serving for model ${modelId}`)
+
+    const servedModelName = this.resolveServedModelName(modelId)
+    const authHeaders = resolveModalAuthHeaders(this.servedModels.get(modelId))
 
     const t0 = Date.now()
     const endpoint = sp.endpoint.replace(/\/+$/, "")
     const url = endpoint.endsWith("/v1") ? `${endpoint}/chat/completions` : `${endpoint}/v1/chat/completions`
 
     try {
-      await fetch(url, {
+      const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders,
+        },
         body: JSON.stringify({
-          model: modelId,
+          model: servedModelName,
           messages: [{ role: "user", content: "ping" }],
           max_tokens: 1,
           temperature: 0,
           stream: false,
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(timeoutMs),
       })
+      if (!res.ok) {
+        const text = await res.text()
+        throw new Error(`HTTP ${res.status}: ${text}`)
+      }
     } catch (err) {
-      throw new Error(`Modal warmup failed: ${err}`)
+      throw new Error(`Modal warmup failed: ${err instanceof Error ? err.message : String(err)}`)
     }
     return Date.now() - t0
   }
@@ -436,7 +490,11 @@ export class ModalEngineAdapter implements EngineAdapter {
     return { process: proc, endpoint }
   }
 
-  private async probeEndpointHealth(endpoint: string, timeoutMs: number): Promise<void> {
+  async probeEndpointHealth(
+    endpoint: string,
+    timeoutMs: number,
+    authHeaders: Record<string, string> = resolveModalAuthHeaders()
+  ): Promise<void> {
     const base = endpoint.replace(/\/v1\/?$/, "")
     const probeUrls = [`${base}/health`, `${endpoint}/models`, `${base}/`]
 
@@ -444,18 +502,55 @@ export class ModalEngineAdapter implements EngineAdapter {
     let lastErr: unknown = null
 
     while (Date.now() < deadline) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+
+      let sawNotFound = false
+      let sawWarming = false
+
       for (const url of probeUrls) {
+        const perRequestTimeout = Math.min(3000, Math.max(250, deadline - Date.now()))
         try {
-          const res = await fetch(url, { signal: AbortSignal.timeout(3000) })
-          if (res.ok || res.status === 404 || res.status === 401) {
-            // Accessible endpoint reached
+          const res = await fetch(url, {
+            headers: authHeaders,
+            signal: AbortSignal.timeout(perRequestTimeout),
+          })
+          if (res.status === 200) {
             return
           }
+          if (res.status === 401 || res.status === 403) {
+            throw new ModalAuthError(
+              `Modal endpoint authentication failed (HTTP ${res.status}) at ${url}. Set MODAL_PROXY_TOKEN or MODAL_API_KEY.`
+            )
+          }
+          if (res.status === 503) {
+            sawWarming = true
+            lastErr = new Error(`HTTP 503 (warming) at ${url}`)
+            continue
+          }
+          if (res.status === 404) {
+            sawNotFound = true
+            lastErr = new Error(`HTTP 404 at ${url}`)
+            continue
+          }
+          lastErr = new Error(`HTTP ${res.status} at ${url}`)
         } catch (err) {
+          if (err instanceof ModalAuthError) {
+            throw err
+          }
           lastErr = err
         }
       }
-      await new Promise((r) => setTimeout(r, 1000))
+
+      // Server responded to all probe URLs without 503/auth error (e.g. only mounts /v1/chat/completions)
+      if (sawNotFound && !sawWarming) {
+        return
+      }
+
+      const sleepMs = Math.min(1000, Math.max(0, deadline - Date.now()))
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs))
+      }
     }
 
     throw new Error(`Endpoint probe timed out after ${timeoutMs}ms: ${lastErr}`)

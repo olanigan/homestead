@@ -311,6 +311,7 @@ export interface RunBenchmarkStreamOptions {
   maxTokens: number
   runs: number
   temperature?: number
+  headers?: Record<string, string>
   onRunComplete?: (run: BenchmarkRunMetrics, runIndex: number, totalRuns: number) => void
 }
 
@@ -330,7 +331,10 @@ export async function runBenchmarkStream(
     const startedAt = Date.now()
     const res = await fetch(targetUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(opts.headers ?? {}),
+      },
       body: JSON.stringify({
         model: opts.modelName,
         messages: [{ role: "user", content: opts.prompt }],

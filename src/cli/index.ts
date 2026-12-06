@@ -10,6 +10,7 @@ import { ObsDb } from "../observability/db.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 import { BENCH_PRESETS, isBenchTask, runBenchmarkStream, type BenchTask } from "../benchmarks/service.js"
 import { getProcessRssMb } from "../core/process-memory.js"
+import { resolveProviderApiKey } from "../core/credentials.js"
 import { formatBytes } from "../core/format.js"
 interface ListOptions {
   source?: ModelSource
@@ -408,12 +409,36 @@ export function registerCli(program: Command): void {
       try {
         proc = await engine.serve(model, port, finalServeOpts)
 
+        const benchHeaders: Record<string, string> = {}
+        const isRemoteEngine =
+          engine.kind === "modal" ||
+          engine.kind === "remote" ||
+          engine.kind === "deepseek" ||
+          engine.kind === "openrouter"
+        if (isRemoteEngine) {
+          const metaKey =
+            (typeof model.metadata?.apiKey === "string" && model.metadata.apiKey.trim()) ||
+            (typeof model.metadata?.api_key === "string" && model.metadata.api_key.trim()) ||
+            null
+          const provider =
+            engine.kind === "modal"
+              ? "modal"
+              : (typeof model.metadata?.provider === "string" && model.metadata.provider) ||
+                model.source ||
+                engine.kind
+          const apiKey = metaKey || resolveProviderApiKey(provider)
+          if (apiKey) {
+            benchHeaders.Authorization = `Bearer ${apiKey}`
+          }
+        }
+
         const summary = await runBenchmarkStream({
           endpoint: proc.endpoint,
           modelName: model.name,
           prompt,
           maxTokens,
           runs: runsCount,
+          headers: Object.keys(benchHeaders).length > 0 ? benchHeaders : undefined,
           onRunComplete: opts.json
             ? undefined
             : (r, idx, total) => {
@@ -423,7 +448,7 @@ export function registerCli(program: Command): void {
               },
         })
 
-        const memoryMb = proc.pid ? getProcessRssMb(proc.pid) : undefined
+        const memoryMb = engine.kind !== "modal" && proc.pid && proc.pid > 0 ? getProcessRssMb(proc.pid) : undefined
 
         // Persist the run to the same SQLite store the UI and runner use,
         // so terminal benchmarks appear in the Benchmark Studio leaderboard.

@@ -6,6 +6,7 @@ import { scanHfHub } from "../scanners/hf-hub.js"
 import { scanGgufFiles } from "../scanners/gguf-file.js"
 import { scanMlx } from "../scanners/mlx.js"
 import { scanLmStudio } from "../scanners/lm-studio.js"
+import { ModalEngineAdapter } from "../engines/modal.js"
 import { loadServers } from "./server-state.js"
 
 const scanners: Scanner[] = [
@@ -14,6 +15,7 @@ const scanners: Scanner[] = [
   { name: "GGUF Files", source: "gguf-file", priority: 3, scan: scanGgufFiles },
   { name: "MLX Models", source: "mlx", priority: 4, scan: scanMlx },
   { name: "LM Studio", source: "lm-studio", priority: 5, scan: () => scanLmStudio() },
+  { name: "Modal Endpoints", source: "modal", priority: 6, scan: () => new ModalEngineAdapter().discover() },
 ]
 
 export function registerScanner(scanner: Scanner): void {
