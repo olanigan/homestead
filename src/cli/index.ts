@@ -5,6 +5,8 @@ import type { ModelSource, ModelRecord, ServingProcess, ServeOptions } from "../
 import { Registry } from "../core/registry.js"
 import { discoverAll } from "../core/scanner.js"
 import { engineManager } from "../engines/index.js"
+import { ObsDb } from "../observability/db.js"
+import type { BenchmarkRecord } from "../observability/types.js"
 import { resolveProxyUrl } from "../provider/proxy.js"
 import { formatBytes } from "../core/format.js"
 interface ListOptions {
@@ -266,6 +268,8 @@ export function registerCli(program: Command): void {
     .option("-b, --batch-size <size>", "Prompt batch size")
     .option("--ub, --ubatch-size <size>", "Physical micro-batch size")
     .option("--fa, --flash-attn", "Enable Flash Attention")
+    .option("--suite <suite>", "Suite name stored with the saved benchmark", "CLI Bench")
+    .option("--label <label>", "Label stored with the saved benchmark")
     .action(async (name: string, opts: {
       port: string
       prompt: string
@@ -277,6 +281,8 @@ export function registerCli(program: Command): void {
       ub?: string
       flashAttn?: boolean
       fa?: boolean
+      suite: string
+      label?: string
     }) => {
       const { model, engine } = await resolveServableModel(name)
       const port = parseInt(opts.port, 10)
@@ -384,6 +390,42 @@ export function registerCli(program: Command): void {
         logger.log(`  Avg TTFT:       ${avgTtft.toFixed(1)} ms`)
         logger.log(`  Avg Prompt TPS: ${avgPromptTps.toFixed(2)} tok/s`)
         logger.log(`  Avg Output TPS: ${avgCompletionTps.toFixed(2)} tok/s\n`)
+
+        // Persist the run to the same SQLite store the UI and runner use,
+        // so terminal benchmarks appear in the Benchmark Studio leaderboard.
+        const lastRun = runResults[runResults.length - 1]
+        const record: BenchmarkRecord = {
+          id: `bench-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          suite: opts.suite || "CLI Bench",
+          model_id: model.id,
+          model_name: model.name,
+          label: opts.label || `${runResults.length} Runs Avg (-t ${serveOpts.threads ?? "auto"})`,
+          config: { ...serveOpts },
+          workload: { promptLength: opts.prompt.length, maxTokens, runs: runsCount },
+          prompt_tokens: lastRun?.promptTokens,
+          output_tokens: lastRun?.completionTokens,
+          total_tokens: (lastRun?.promptTokens ?? 0) + (lastRun?.completionTokens ?? 0),
+          ttft_ms: avgTtft,
+          prompt_tps: avgPromptTps,
+          completion_tps: avgCompletionTps,
+          total_ms: runResults.reduce((acc, r) => acc + r.totalMs, 0) / runResults.length,
+          status: "completed",
+          created_at: new Date().toISOString(),
+        }
+        try {
+          const db = new ObsDb()
+          try {
+            if (db.insertBenchmark(record)) {
+              logger.log(`Saved benchmark ${record.id} (suite: ${record.suite})`)
+            } else {
+              logger.error("Warning: benchmark was not saved to the database")
+            }
+          } finally {
+            db.close()
+          }
+        } catch (err) {
+          logger.error(`Warning: could not save benchmark: ${err instanceof Error ? err.message : String(err)}`)
+        }
       } catch (err) {
         logger.error(`Benchmark failed: ${err instanceof Error ? err.message : String(err)}`)
         process.exit(1)
