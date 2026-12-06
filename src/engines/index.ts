@@ -10,6 +10,7 @@ import { addServer, removeServer, loadServers } from "../core/server-state.js"
 import { resolveServeOptions } from "../core/profiles.js"
 import { getProcessRssMb } from "../core/process-memory.js"
 
+import { MlxAdapter } from "./mlx.js"
 import { ModalEngineAdapter } from "./modal.js"
 import { RemoteOpenAIAdapter } from "./remote.js"
 
@@ -740,6 +741,7 @@ export class EngineManager {
   constructor() {
     this.adapters.push(new OllamaAdapter())
     this.adapters.push(new LlamaCppAdapter())
+    this.adapters.push(new MlxAdapter())
     this.adapters.push(new ModalEngineAdapter())
     this.adapters.push(new RemoteOpenAIAdapter())
   }
@@ -773,6 +775,7 @@ export class EngineManager {
 }
 
 export const engineManager = new EngineManager()
+export { MlxAdapter } from "./mlx.js"
 export { ModalEngineAdapter } from "./modal.js"
 export { RemoteOpenAIAdapter } from "./remote.js"
 
