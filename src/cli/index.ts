@@ -4,7 +4,8 @@ import { Command } from "commander"
 import type { ModelSource, ModelRecord, ServingProcess, ServeOptions } from "../types.js"
 import { Registry } from "../core/registry.js"
 import { discoverAll } from "../core/scanner.js"
-import { engineManager } from "../engines/index.js"
+import { engineManager, resolveCtxSize } from "../engines/index.js"
+import { formatProfileSummary, isServeProfileName, resolveServeOptions } from "../core/profiles.js"
 import { ObsDb } from "../observability/db.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 import { resolveProxyUrl } from "../provider/proxy.js"
@@ -196,6 +197,9 @@ export function registerCli(program: Command): void {
     .argument("<name>", "Model name or ID")
     .option("-p, --port <port>", "Port to serve on", "8080")
     .option("-d, --detach", "Detach after the server is healthy and exit the CLI")
+    .option("--profile <profile>", "Serving profile preset (default, coding, fast)")
+    .option("-c, --ctx-size <tokens>", "Context window size in tokens")
+    .option("--n-cpu-moe <layers>", "Number of MoE layers to keep on CPU (llama.cpp --n-cpu-moe)")
     .option("-t, --threads <threads>", "Number of CPU threads for inference")
     .option("--ngl, --gpu-layers <layers>", "Number of layers to offload to GPU/Metal")
     .option("-b, --batch-size <size>", "Prompt batch size")
@@ -208,6 +212,9 @@ export function registerCli(program: Command): void {
     .action(async (name: string, opts: {
       port: string
       detach?: boolean
+      profile?: string
+      ctxSize?: string
+      nCpuMoe?: string
       threads?: string
       gpuLayers?: string
       ngl?: string
@@ -226,9 +233,35 @@ export function registerCli(program: Command): void {
       const serveOpts: ServeOptions = {
         detach: opts.detach,
       }
+      if (opts.profile !== undefined) {
+        const normalizedProfile = opts.profile.toLowerCase()
+        if (!isServeProfileName(normalizedProfile)) {
+          logger.error(`Invalid --profile "${opts.profile}". Expected "default", "coding", or "fast".`)
+          process.exit(1)
+        }
+        serveOpts.profile = normalizedProfile
+      }
+      if (opts.ctxSize !== undefined) {
+        const parsedCtx = parseInt(opts.ctxSize, 10)
+        if (!Number.isFinite(parsedCtx) || parsedCtx <= 0) {
+          logger.error(`Invalid --ctx-size "${opts.ctxSize}". Expected a positive integer.`)
+          process.exit(1)
+        }
+        serveOpts.ctxSize = parsedCtx
+      }
+      if (opts.nCpuMoe !== undefined) {
+        const parsedMoe = parseInt(opts.nCpuMoe, 10)
+        if (!Number.isFinite(parsedMoe) || parsedMoe < 0) {
+          logger.error(`Invalid --n-cpu-moe "${opts.nCpuMoe}". Expected a non-negative integer.`)
+          process.exit(1)
+        }
+        serveOpts.nCpuMoe = parsedMoe
+      }
       if (opts.threads !== undefined) serveOpts.threads = parseInt(opts.threads, 10)
       const gpuLayersVal = opts.gpuLayers ?? opts.ngl
-      if (gpuLayersVal !== undefined) serveOpts.gpuLayers = parseInt(gpuLayersVal, 10)
+      if (gpuLayersVal !== undefined) {
+        serveOpts.gpuLayers = gpuLayersVal.toLowerCase() === "all" ? "all" : parseInt(gpuLayersVal, 10)
+      }
       if (opts.batchSize !== undefined) serveOpts.batchSize = parseInt(opts.batchSize, 10)
       const ubatchVal = opts.ubatchSize ?? opts.ub
       if (ubatchVal !== undefined) serveOpts.ubatchSize = parseInt(ubatchVal, 10)
@@ -240,9 +273,14 @@ export function registerCli(program: Command): void {
       if (npVal !== undefined) serveOpts.parallel = parseInt(npVal, 10)
       if (opts.draftModel !== undefined) serveOpts.draftModel = opts.draftModel
 
+      const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
       logger.log(`Starting ${model.name} via ${engine.name} on port ${opts.port}...`)
+      if (serveOpts.profile) {
+        const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
+        logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+      }
       try {
-        const proc = await engine.serve(model, parseInt(opts.port, 10), serveOpts)
+        const proc = await engine.serve(model, parseInt(opts.port, 10), finalServeOpts)
         registry.updateStatus(model.id, "serving")
         logger.log(`  Serving at ${proc.endpoint}`)
         logger.log(`  PID: ${proc.pid}`)
@@ -264,6 +302,12 @@ export function registerCli(program: Command): void {
     .option("--prompt <prompt>", "Prompt for benchmarking", "Explain quantum computing in 3 simple paragraphs.")
     .option("--max-tokens <tokens>", "Maximum tokens to generate", "128")
     .option("--runs <runs>", "Number of benchmark iterations", "3")
+    .option("--profile <profile>", "Serving profile preset (default, coding, fast)")
+    .option("-c, --ctx-size <tokens>", "Context window size in tokens")
+    .option("--ngl, --gpu-layers <layers>", "Number of layers to offload to GPU/Metal")
+    .option("--cache-type-k <type>", "KV cache quantization type for K (f16, q8_0, q4_0, etc.)")
+    .option("--cache-type-v <type>", "KV cache quantization type for V (f16, q8_0, q4_0, etc.)")
+    .option("--n-cpu-moe <layers>", "Number of MoE layers to keep on CPU (llama.cpp --n-cpu-moe)")
     .option("-t, --threads <threads>", "Number of CPU threads for inference")
     .option("-b, --batch-size <size>", "Prompt batch size")
     .option("--ub, --ubatch-size <size>", "Physical micro-batch size")
@@ -275,6 +319,13 @@ export function registerCli(program: Command): void {
       prompt: string
       maxTokens: string
       runs: string
+      profile?: string
+      ctxSize?: string
+      gpuLayers?: string
+      ngl?: string
+      cacheTypeK?: string
+      cacheTypeV?: string
+      nCpuMoe?: string
       threads?: string
       batchSize?: string
       ubatchSize?: string
@@ -290,6 +341,36 @@ export function registerCli(program: Command): void {
       const runsCount = Math.max(1, parseInt(opts.runs, 10) || 3)
 
       const serveOpts: ServeOptions = {}
+      if (opts.profile !== undefined) {
+        const normalizedProfile = opts.profile.toLowerCase()
+        if (!isServeProfileName(normalizedProfile)) {
+          logger.error(`Invalid --profile "${opts.profile}". Expected "default", "coding", or "fast".`)
+          process.exit(1)
+        }
+        serveOpts.profile = normalizedProfile
+      }
+      if (opts.ctxSize !== undefined) {
+        const parsedCtx = parseInt(opts.ctxSize, 10)
+        if (!Number.isFinite(parsedCtx) || parsedCtx <= 0) {
+          logger.error(`Invalid --ctx-size "${opts.ctxSize}". Expected a positive integer.`)
+          process.exit(1)
+        }
+        serveOpts.ctxSize = parsedCtx
+      }
+      const gpuLayersVal = opts.gpuLayers ?? opts.ngl
+      if (gpuLayersVal !== undefined) {
+        serveOpts.gpuLayers = gpuLayersVal.toLowerCase() === "all" ? "all" : parseInt(gpuLayersVal, 10)
+      }
+      if (opts.cacheTypeK !== undefined) serveOpts.cacheTypeK = opts.cacheTypeK
+      if (opts.cacheTypeV !== undefined) serveOpts.cacheTypeV = opts.cacheTypeV
+      if (opts.nCpuMoe !== undefined) {
+        const parsedMoe = parseInt(opts.nCpuMoe, 10)
+        if (!Number.isFinite(parsedMoe) || parsedMoe < 0) {
+          logger.error(`Invalid --n-cpu-moe "${opts.nCpuMoe}". Expected a non-negative integer.`)
+          process.exit(1)
+        }
+        serveOpts.nCpuMoe = parsedMoe
+      }
       if (opts.threads !== undefined) serveOpts.threads = parseInt(opts.threads, 10)
       if (opts.batchSize !== undefined) serveOpts.batchSize = parseInt(opts.batchSize, 10)
       const ubatchVal = opts.ubatchSize ?? opts.ub
@@ -297,10 +378,15 @@ export function registerCli(program: Command): void {
       const faVal = opts.flashAttn ?? opts.fa
       if (faVal !== undefined) serveOpts.flashAttn = faVal
 
+      const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
       logger.log(`\nBenchmarking ${model.name} (${runsCount} runs, max_tokens: ${maxTokens})...`)
+      if (serveOpts.profile) {
+        const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
+        logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+      }
       let proc: ServingProcess | null = null
       try {
-        proc = await engine.serve(model, port, serveOpts)
+        proc = await engine.serve(model, port, finalServeOpts)
         const targetUrl = resolveProxyUrl(proc.endpoint, "/v1/chat/completions")
 
         const runResults: Array<{
@@ -400,7 +486,7 @@ export function registerCli(program: Command): void {
           model_id: model.id,
           model_name: model.name,
           label: opts.label || `${runResults.length} Runs Avg (-t ${serveOpts.threads ?? "auto"})`,
-          config: { ...serveOpts },
+          config: { ...finalServeOpts },
           workload: { promptLength: opts.prompt.length, maxTokens, runs: runsCount },
           prompt_tokens: lastRun?.promptTokens,
           output_tokens: lastRun?.completionTokens,
@@ -669,14 +755,35 @@ export function registerCli(program: Command): void {
       }
 
       if (recommended) {
-        const flagHint = recommended.recommendedFlags.length > 0
-          ? `  (flags: ${recommended.recommendedFlags.join(" ")})`
-          : ""
+        const serveFlags: string[] = []
+        if (task === "coding") {
+          serveFlags.push("--profile", "coding")
+        }
+        const recFlags = recommended.recommendedFlags
+        for (let i = 0; i < recFlags.length; i++) {
+          const flag = recFlags[i]
+          if (flag === "--flash-attn") {
+            if (task !== "coding") serveFlags.push("--flash-attn")
+          } else if (flag === "--kv-quant" && recFlags[i + 1]) {
+            const kvVal = recFlags[++i]!
+            if (task !== "coding" || kvVal !== "q8_0") {
+              serveFlags.push("--cache-type-k", kvVal, "--cache-type-v", kvVal)
+            }
+          } else if (flag === "--ctx-size" && recFlags[i + 1]) {
+            serveFlags.push("--ctx-size", recFlags[++i]!)
+          } else if (flag === "--n-cpu-moe" && recFlags[i + 1]) {
+            serveFlags.push("--n-cpu-moe", recFlags[++i]!)
+          }
+        }
+        const serveFlagStr = serveFlags.length > 0 ? ` ${serveFlags.join(" ")}` : ""
         if (sourceKind === "hf" && hfRepo) {
           const filter = recommended.quant ?? (recommended.name.split("/").pop() ?? recommended.name)
-          logger.log(`\n  Recommended: homestead pull hf://${hfRepo} --file "${filter}"${flagHint}`)
+          logger.log(`\n  Recommended: homestead pull hf://${hfRepo} --file "${filter}"`)
+          if (serveFlags.length > 0) {
+            logger.log(`  Serve with:  homestead serve <model>${serveFlagStr}`)
+          }
         } else {
-          logger.log(`\n  Recommended: homestead serve ${target}${flagHint}`)
+          logger.log(`\n  Recommended: homestead serve ${target}${serveFlagStr}`)
         }
       } else {
         logger.log(`\n  No variant fits in available memory (${formatBytes(hw.totalBudgetBytes)} total budget).`)

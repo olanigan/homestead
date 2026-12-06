@@ -70,4 +70,50 @@ describe("buildLlamaArgs", () => {
     expect(argv).toContain("--jinja")
     expect(argv).toContain("--no-webui")
   })
+
+  test("honors explicit ctxSize override over model metadata", () => {
+    const { argv, ctxSize } = buildLlamaArgs(
+      [],
+      makeModel("Q4_K_M", { context_length: 16384 }),
+      "/models/coder.gguf",
+      "127.0.0.1",
+      18770,
+      { ctxSize: 65536 },
+    )
+    expect(ctxSize).toBe(65536)
+    expect(getFlagValue(argv, "--ctx-size")).toBe("65536")
+  })
+
+  test("emits --n-cpu-moe only when nCpuMoe is a positive number", () => {
+    const withMoe = buildLlamaArgs([], makeModel("Q4_K_M"), "/tmp/m.gguf", "127.0.0.1", 18766, {
+      nCpuMoe: 12,
+    })
+    expect(getFlagValue(withMoe.argv, "--n-cpu-moe")).toBe("12")
+
+    const withZero = buildLlamaArgs([], makeModel("Q4_K_M"), "/tmp/m.gguf", "127.0.0.1", 18766, {
+      nCpuMoe: 0,
+    })
+    expect(withZero.argv).not.toContain("--n-cpu-moe")
+
+    const withoutMoe = buildLlamaArgs([], makeModel("Q4_K_M"), "/tmp/m.gguf", "127.0.0.1", 18766)
+    expect(withoutMoe.argv).not.toContain("--n-cpu-moe")
+  })
+
+  test("resolves profile defaults when profile is provided", () => {
+    const { argv, ctxSize } = buildLlamaArgs(
+      [],
+      makeModel("Q4_K_M", { context_length: 65536 }),
+      "/models/coder.gguf",
+      "127.0.0.1",
+      18770,
+      { profile: "fast" },
+    )
+    expect(ctxSize).toBe(16384)
+    expect(getFlagValue(argv, "--ctx-size")).toBe("16384")
+    expect(getFlagValue(argv, "--flash-attn")).toBe("on")
+    expect(getFlagValue(argv, "--cache-type-k")).toBe("q8_0")
+    expect(getFlagValue(argv, "--cache-type-v")).toBe("q8_0")
+    expect(getFlagValue(argv, "--parallel")).toBe("1")
+    expect(getFlagValue(argv, "-ngl")).toBe("99")
+  })
 })
