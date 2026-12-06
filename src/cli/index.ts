@@ -8,7 +8,8 @@ import { engineManager, resolveCtxSize } from "../engines/index.js"
 import { formatProfileSummary, isServeProfileName, resolveServeOptions } from "../core/profiles.js"
 import { ObsDb } from "../observability/db.js"
 import type { BenchmarkRecord } from "../observability/types.js"
-import { resolveProxyUrl } from "../provider/proxy.js"
+import { BENCH_PRESETS, isBenchTask, runBenchmarkStream, type BenchTask } from "../benchmarks/service.js"
+import { getProcessRssMb } from "../core/process-memory.js"
 import { formatBytes } from "../core/format.js"
 interface ListOptions {
   source?: ModelSource
@@ -299,8 +300,9 @@ export function registerCli(program: Command): void {
     .description("Benchmark model inference performance (TTFT, Prompt TPS, Completion TPS)")
     .argument("<name>", "Model name or GGUF file path")
     .option("-p, --port <port>", "Port to serve benchmark on", "18799")
-    .option("--prompt <prompt>", "Prompt for benchmarking", "Explain quantum computing in 3 simple paragraphs.")
-    .option("--max-tokens <tokens>", "Maximum tokens to generate", "128")
+    .option("--task <task>", "Benchmark task preset (chat, coding, long-ctx)", "chat")
+    .option("--prompt <prompt>", "Custom prompt for benchmarking (overrides --task preset prompt)")
+    .option("--max-tokens <tokens>", "Maximum tokens to generate (defaults to task preset)")
     .option("--runs <runs>", "Number of benchmark iterations", "3")
     .option("--profile <profile>", "Serving profile preset (default, coding, fast)")
     .option("-c, --ctx-size <tokens>", "Context window size in tokens")
@@ -314,10 +316,12 @@ export function registerCli(program: Command): void {
     .option("--fa, --flash-attn", "Enable Flash Attention")
     .option("--suite <suite>", "Suite name stored with the saved benchmark", "CLI Bench")
     .option("--label <label>", "Label stored with the saved benchmark")
+    .option("--json", "Emit structured JSON output")
     .action(async (name: string, opts: {
       port: string
-      prompt: string
-      maxTokens: string
+      task?: string
+      prompt?: string
+      maxTokens?: string
       runs: string
       profile?: string
       ctxSize?: string
@@ -334,10 +338,24 @@ export function registerCli(program: Command): void {
       fa?: boolean
       suite: string
       label?: string
+      json?: boolean
     }) => {
+      const taskRaw = (opts.task ?? "chat").toLowerCase()
+      if (!isBenchTask(taskRaw)) {
+        logger.error(`Invalid --task "${opts.task}". Expected "chat", "coding", or "long-ctx".`)
+        process.exit(1)
+      }
+      const task: BenchTask = taskRaw
+      const preset = BENCH_PRESETS[task]
+      const prompt = opts.prompt ?? preset.prompt
+      const maxTokens = opts.maxTokens !== undefined ? parseInt(opts.maxTokens, 10) : preset.maxTokens
+      if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
+        logger.error(`Invalid --max-tokens "${opts.maxTokens}". Expected a positive integer.`)
+        process.exit(1)
+      }
+
       const { model, engine } = await resolveServableModel(name)
       const port = parseInt(opts.port, 10)
-      const maxTokens = parseInt(opts.maxTokens, 10)
       const runsCount = Math.max(1, parseInt(opts.runs, 10) || 3)
 
       const serveOpts: ServeOptions = {}
@@ -379,138 +397,102 @@ export function registerCli(program: Command): void {
       if (faVal !== undefined) serveOpts.flashAttn = faVal
 
       const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
-      logger.log(`\nBenchmarking ${model.name} (${runsCount} runs, max_tokens: ${maxTokens})...`)
-      if (serveOpts.profile) {
-        const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
-        logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+      if (!opts.json) {
+        logger.log(`\nBenchmarking ${model.name} (task: ${task}, ${runsCount} runs, max_tokens: ${maxTokens})...`)
+        if (serveOpts.profile) {
+          const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
+          logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+        }
       }
       let proc: ServingProcess | null = null
       try {
         proc = await engine.serve(model, port, finalServeOpts)
-        const targetUrl = resolveProxyUrl(proc.endpoint, "/v1/chat/completions")
 
-        const runResults: Array<{
-          ttftMs: number
-          promptTps: number
-          completionTps: number
-          promptTokens: number
-          completionTokens: number
-          totalMs: number
-        }> = []
+        const summary = await runBenchmarkStream({
+          endpoint: proc.endpoint,
+          modelName: model.name,
+          prompt,
+          maxTokens,
+          runs: runsCount,
+          onRunComplete: opts.json
+            ? undefined
+            : (r, idx, total) => {
+                logger.log(
+                  `  Run ${idx}/${total}: TTFT: ${r.ttftMs.toFixed(1)}ms | Prompt TPS: ${r.promptTps.toFixed(2)} | Completion TPS: ${r.completionTps.toFixed(2)} | Total: ${r.totalMs}ms (prompt: ${r.promptTokens} tok, completion: ${r.completionTokens} tok)`
+                )
+              },
+        })
 
-        for (let i = 1; i <= runsCount; i++) {
-          const startedAt = Date.now()
-          const res = await fetch(targetUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              model: model.name,
-              messages: [{ role: "user", content: opts.prompt }],
-              max_tokens: maxTokens,
-              temperature: 0,
-              stream: true,
-              stream_options: { include_usage: true },
-            }),
-          })
-
-          if (!res.ok || !res.body) {
-            throw new Error(`Inference request failed with HTTP ${res.status}: ${await res.text()}`)
-          }
-
-          const reader = res.body.getReader()
-          const decoder = new TextDecoder()
-          let firstTokenTs = 0
-          let completionTokens = 0
-          let promptTokens = Math.max(1, Math.round(opts.prompt.length / 4))
-          let serverPromptTps: number | undefined
-          let serverCompletionTps: number | undefined
-          let serverTtftMs: number | undefined
-
-          while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            const chunk = decoder.decode(value, { stream: true })
-            const lines = chunk.split("\n")
-            for (const line of lines) {
-              if (!line.startsWith("data: ")) continue
-              const dataStr = line.slice(6).trim()
-              if (dataStr === "[DONE]") continue
-              try {
-                const parsed = JSON.parse(dataStr)
-                const delta = parsed.choices?.[0]?.delta
-                if (delta?.content || delta?.reasoning_content) {
-                  if (!firstTokenTs) {
-                    firstTokenTs = Date.now()
-                  }
-                  completionTokens++
-                }
-                if (parsed.usage) {
-                  if (parsed.usage.prompt_tokens) promptTokens = parsed.usage.prompt_tokens
-                  if (parsed.usage.completion_tokens) completionTokens = parsed.usage.completion_tokens
-                }
-                if (parsed.timings) {
-                  if (parsed.timings.prompt_per_second) serverPromptTps = Number(parsed.timings.prompt_per_second.toFixed(2))
-                  if (parsed.timings.predicted_per_second) serverCompletionTps = Number(parsed.timings.predicted_per_second.toFixed(2))
-                  if (parsed.timings.prompt_ms) serverTtftMs = Number(parsed.timings.prompt_ms.toFixed(2))
-                }
-              } catch {}
-            }
-          }
-
-          const totalMs = Date.now() - startedAt
-          const ttftMs = serverTtftMs ?? (firstTokenTs ? firstTokenTs - startedAt : totalMs)
-          const genMs = Math.max(1, totalMs - (firstTokenTs ? firstTokenTs - startedAt : 0))
-          const promptTps = serverPromptTps ?? (ttftMs > 0 ? Number(((promptTokens / (ttftMs / 1000))).toFixed(2)) : 0)
-          const completionTps = serverCompletionTps ?? (genMs > 0 ? Number(((completionTokens / (genMs / 1000))).toFixed(2)) : 0)
-
-          runResults.push({ ttftMs, promptTps, completionTps, promptTokens, completionTokens, totalMs })
-          logger.log(`  Run ${i}/${runsCount}: TTFT: ${ttftMs.toFixed(1)}ms | Prompt TPS: ${promptTps.toFixed(2)} | Completion TPS: ${completionTps.toFixed(2)} | Total: ${totalMs}ms (prompt: ${promptTokens} tok, completion: ${completionTokens} tok)`)
-        }
-
-        const avgTtft = runResults.reduce((acc, r) => acc + r.ttftMs, 0) / runResults.length
-        const avgPromptTps = runResults.reduce((acc, r) => acc + r.promptTps, 0) / runResults.length
-        const avgCompletionTps = runResults.reduce((acc, r) => acc + r.completionTps, 0) / runResults.length
-
-        logger.log(`\nBenchmark Summary for ${model.name}:`)
-        logger.log(`  Runs:           ${runResults.length}`)
-        logger.log(`  Avg TTFT:       ${avgTtft.toFixed(1)} ms`)
-        logger.log(`  Avg Prompt TPS: ${avgPromptTps.toFixed(2)} tok/s`)
-        logger.log(`  Avg Output TPS: ${avgCompletionTps.toFixed(2)} tok/s\n`)
+        const memoryMb = proc.pid ? getProcessRssMb(proc.pid) : undefined
 
         // Persist the run to the same SQLite store the UI and runner use,
         // so terminal benchmarks appear in the Benchmark Studio leaderboard.
-        const lastRun = runResults[runResults.length - 1]
+        const lastRun = summary.runs[summary.runs.length - 1]
         const record: BenchmarkRecord = {
           id: `bench-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           suite: opts.suite || "CLI Bench",
           model_id: model.id,
           model_name: model.name,
-          label: opts.label || `${runResults.length} Runs Avg (-t ${serveOpts.threads ?? "auto"})`,
-          config: { ...finalServeOpts },
-          workload: { promptLength: opts.prompt.length, maxTokens, runs: runsCount },
+          label: opts.label || `${summary.runs.length} Runs Avg (${task}, -t ${serveOpts.threads ?? "auto"})`,
+          config: { ...finalServeOpts, ...(memoryMb !== undefined ? { memoryMb } : {}) },
+          workload: { task, promptLength: prompt.length, maxTokens, runs: runsCount },
           prompt_tokens: lastRun?.promptTokens,
           output_tokens: lastRun?.completionTokens,
           total_tokens: (lastRun?.promptTokens ?? 0) + (lastRun?.completionTokens ?? 0),
-          ttft_ms: avgTtft,
-          prompt_tps: avgPromptTps,
-          completion_tps: avgCompletionTps,
-          total_ms: runResults.reduce((acc, r) => acc + r.totalMs, 0) / runResults.length,
+          ttft_ms: summary.avgTtftMs,
+          prompt_tps: summary.avgPromptTps,
+          completion_tps: summary.avgCompletionTps,
+          total_ms: summary.avgTotalMs,
           status: "completed",
           created_at: new Date().toISOString(),
         }
         try {
           const db = new ObsDb()
           try {
-            if (db.insertBenchmark(record)) {
-              logger.log(`Saved benchmark ${record.id} (suite: ${record.suite})`)
-            } else {
-              logger.error("Warning: benchmark was not saved to the database")
+            const saved = db.insertBenchmark(record)
+            if (!opts.json) {
+              if (saved) {
+                logger.log(`Saved benchmark ${record.id} (suite: ${record.suite})`)
+              } else {
+                logger.error("Warning: benchmark was not saved to the database")
+              }
             }
           } finally {
             db.close()
           }
         } catch (err) {
-          logger.error(`Warning: could not save benchmark: ${err instanceof Error ? err.message : String(err)}`)
+          if (!opts.json) {
+            logger.error(`Warning: could not save benchmark: ${err instanceof Error ? err.message : String(err)}`)
+          }
+        }
+
+        if (opts.json) {
+          logger.log(
+            JSON.stringify(
+              {
+                model: model.name,
+                engine: engine.kind,
+                profile: serveOpts.profile ?? null,
+                serveOptions: finalServeOpts,
+                task,
+                memoryMb: memoryMb ?? null,
+                results: summary,
+              },
+              null,
+              2
+            )
+          )
+        } else {
+          logger.log(`\nBenchmark Summary for ${model.name}:`)
+          logger.log(`  Task:           ${task}`)
+          logger.log(`  Runs:           ${summary.runs.length}`)
+          logger.log(`  Avg TTFT:       ${summary.avgTtftMs.toFixed(1)} ms`)
+          logger.log(`  Avg Prompt TPS: ${summary.avgPromptTps.toFixed(2)} tok/s`)
+          logger.log(`  Avg Output TPS: ${summary.avgCompletionTps.toFixed(2)} tok/s`)
+          if (memoryMb !== undefined) {
+            logger.log(`  Memory RSS:     ${memoryMb.toFixed(1)} MB`)
+          }
+          logger.log("")
         }
       } catch (err) {
         logger.error(`Benchmark failed: ${err instanceof Error ? err.message : String(err)}`)

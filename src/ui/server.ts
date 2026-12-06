@@ -7,7 +7,8 @@ import { discoverAll } from "../core/scanner.js"
 import { engineManager } from "../engines/index.js"
 import { globalEmitter } from "../observability/emitter.js"
 import { createProviderApp } from "../provider/homestead.js"
-import { resolveProxyUrl } from "../provider/proxy.js"
+import { BENCH_PRESETS, isBenchTask, runBenchmarkStream, type BenchTask } from "../benchmarks/service.js"
+import { getProcessRssMb } from "../core/process-memory.js"
 import type { ServeOptions } from "../types.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 
@@ -93,8 +94,10 @@ export async function serveUi(
         body = (await c.req.json()) || {}
       } catch {}
 
-      const prompt = body.prompt || "Explain quantum computing in 3 simple paragraphs."
-      const maxTokens = body.maxTokens || 64
+      const task: BenchTask = typeof body.task === "string" && isBenchTask(body.task) ? body.task : "chat"
+      const preset = BENCH_PRESETS[task]
+      const prompt = body.prompt || preset.prompt
+      const maxTokens = body.maxTokens || (body.task ? preset.maxTokens : 64)
       const runs = Math.max(1, body.runs || 2)
       const serveOpts: ServeOptions = {
         threads: body.threads !== undefined ? Number(body.threads) : undefined,
@@ -106,92 +109,23 @@ export async function serveUi(
 
       const benchPort = 18800 + Math.floor(Math.random() * 80)
       const proc = await engine.serve(model, benchPort, serveOpts)
-      const targetUrl = resolveProxyUrl(proc.endpoint, "/v1/chat/completions")
 
-      const runResults: Array<{
-        ttftMs: number
-        promptTps: number
-        completionTps: number
-        promptTokens: number
-        completionTokens: number
-        totalMs: number
-      }> = []
-
+      let summary: Awaited<ReturnType<typeof runBenchmarkStream>>
+      let memoryMb: number | undefined
       try {
-        for (let i = 0; i < runs; i++) {
-          const startedAt = Date.now()
-          const res = await fetch(targetUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              model: model.name,
-              messages: [{ role: "user", content: prompt }],
-              max_tokens: maxTokens,
-              temperature: 0,
-              stream: true,
-              stream_options: { include_usage: true },
-            }),
-          })
-
-          if (!res.ok || !res.body) {
-            throw new Error(`Inference request failed with HTTP ${res.status}: ${await res.text()}`)
-          }
-
-          const reader = res.body.getReader()
-          const decoder = new TextDecoder()
-          let firstTokenTs = 0
-          let completionTokens = 0
-          let promptTokens = Math.max(1, Math.round(prompt.length / 4))
-          let serverPromptTps: number | undefined
-          let serverCompletionTps: number | undefined
-          let serverTtftMs: number | undefined
-
-          while (true) {
-            const { done, value } = await reader.read()
-            if (done) break
-            const chunk = decoder.decode(value, { stream: true })
-            const lines = chunk.split("\n")
-            for (const line of lines) {
-              if (!line.startsWith("data: ")) continue
-              const dataStr = line.slice(6).trim()
-              if (dataStr === "[DONE]") continue
-              try {
-                const parsed = JSON.parse(dataStr)
-                const delta = parsed.choices?.[0]?.delta
-                if (delta?.content || delta?.reasoning_content) {
-                  if (!firstTokenTs) firstTokenTs = Date.now()
-                  completionTokens++
-                }
-                if (parsed.usage) {
-                  if (parsed.usage.prompt_tokens) promptTokens = parsed.usage.prompt_tokens
-                  if (parsed.usage.completion_tokens) completionTokens = parsed.usage.completion_tokens
-                }
-                if (parsed.timings) {
-                  if (parsed.timings.prompt_per_second) serverPromptTps = Number(parsed.timings.prompt_per_second.toFixed(2))
-                  if (parsed.timings.predicted_per_second) serverCompletionTps = Number(parsed.timings.predicted_per_second.toFixed(2))
-                  if (parsed.timings.prompt_ms) serverTtftMs = Number(parsed.timings.prompt_ms.toFixed(2))
-                }
-              } catch {}
-            }
-          }
-
-          const totalMs = Date.now() - startedAt
-          const ttftMs = serverTtftMs ?? (firstTokenTs ? firstTokenTs - startedAt : totalMs)
-          const genMs = Math.max(1, totalMs - (firstTokenTs ? firstTokenTs - startedAt : 0))
-          const promptTps = serverPromptTps ?? (ttftMs > 0 ? Number(((promptTokens / (ttftMs / 1000))).toFixed(2)) : 0)
-          const completionTps = serverCompletionTps ?? (genMs > 0 ? Number(((completionTokens / (genMs / 1000))).toFixed(2)) : 0)
-
-          runResults.push({ ttftMs, promptTps, completionTps, promptTokens, completionTokens, totalMs })
-        }
+        summary = await runBenchmarkStream({
+          endpoint: proc.endpoint,
+          modelName: model.name,
+          prompt,
+          maxTokens,
+          runs,
+        })
+        memoryMb = proc.pid ? getProcessRssMb(proc.pid) : undefined
       } finally {
         await engine.stop(proc)
       }
 
-      const avgTtft = runResults.reduce((acc, r) => acc + r.ttftMs, 0) / runResults.length
-      const avgPromptTps = runResults.reduce((acc, r) => acc + r.promptTps, 0) / runResults.length
-      const avgCompletionTps = runResults.reduce((acc, r) => acc + r.completionTps, 0) / runResults.length
-      const avgTotalMs = runResults.reduce((acc, r) => acc + r.totalMs, 0) / runResults.length
-      const lastRun = runResults[runResults.length - 1]
+      const lastRun = summary.runs[summary.runs.length - 1]
 
       const record: BenchmarkRecord = {
         id: `bench-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -199,15 +133,15 @@ export async function serveUi(
         model_id: model.id,
         model_name: model.name,
         label: body.label || (runs === 1 ? `Single Run (${maxTokens} tokens)` : `${runs} Runs Avg (-t ${serveOpts.threads ?? "auto"})`),
-        config: { ...serveOpts },
-        workload: { promptLength: prompt.length, maxTokens, runs },
+        config: { ...serveOpts, ...(memoryMb !== undefined ? { memoryMb } : {}) },
+        workload: { task, promptLength: prompt.length, maxTokens, runs },
         prompt_tokens: lastRun?.promptTokens,
         output_tokens: lastRun?.completionTokens,
         total_tokens: (lastRun?.promptTokens ?? 0) + (lastRun?.completionTokens ?? 0),
-        ttft_ms: avgTtft,
-        prompt_tps: avgPromptTps,
-        completion_tps: avgCompletionTps,
-        total_ms: avgTotalMs,
+        ttft_ms: summary.avgTtftMs,
+        prompt_tps: summary.avgPromptTps,
+        completion_tps: summary.avgCompletionTps,
+        total_ms: summary.avgTotalMs,
         status: "completed",
         created_at: new Date().toISOString(),
       }
@@ -216,11 +150,12 @@ export async function serveUi(
 
       return c.json({
         record,
-        runs: runResults,
-        avgTtft,
-        avgPromptTps,
-        avgCompletionTps,
-        avgTotalMs,
+        runs: summary.runs,
+        avgTtft: summary.avgTtftMs,
+        avgPromptTps: summary.avgPromptTps,
+        avgCompletionTps: summary.avgCompletionTps,
+        avgTotalMs: summary.avgTotalMs,
+        memoryMb: memoryMb ?? null,
       })
     } catch (err) {
       return c.json({ error: String(err) }, 500)

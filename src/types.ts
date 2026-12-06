@@ -70,6 +70,7 @@ export interface EngineStatus {
   port: number | null
   version: string | null
   healthy: boolean
+  memoryMb?: number
   error?: string
 }
 

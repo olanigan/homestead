@@ -8,6 +8,7 @@ import type { ModelRecord, EngineAdapter, ServingProcess, EngineStatus, StreamEv
 import { globalEmitter } from "../observability/emitter.js"
 import { addServer, removeServer, loadServers } from "../core/server-state.js"
 import { resolveServeOptions } from "../core/profiles.js"
+import { getProcessRssMb } from "../core/process-memory.js"
 
 import { ModalEngineAdapter } from "./modal.js"
 import { RemoteOpenAIAdapter } from "./remote.js"
@@ -538,11 +539,39 @@ export class LlamaCppAdapter implements EngineAdapter {
     const entries = [...this.processes.values()]
     const latest = entries[entries.length - 1]
     const targetPort = latest?.port || 8080
+    let totalRssMb = 0
+    let hasRss = false
+    for (const entry of entries) {
+      if (this.isAliveEntry(entry) && entry.process.pid) {
+        const rss = getProcessRssMb(entry.process.pid)
+        if (rss !== undefined) {
+          totalRssMb += rss
+          hasRss = true
+        }
+      }
+    }
+    const memoryMb = hasRss ? Math.round(totalRssMb * 10) / 10 : undefined
     try {
       const res = await fetch(`http://127.0.0.1:${targetPort}/health`, { signal: AbortSignal.timeout(2000) })
-      return { kind: this.kind, running: res.ok, modelsCount: this.processes.size, port: targetPort, version: null, healthy: res.ok }
+      return {
+        kind: this.kind,
+        running: res.ok,
+        modelsCount: this.processes.size,
+        port: targetPort,
+        version: null,
+        healthy: res.ok,
+        ...(memoryMb !== undefined ? { memoryMb } : {}),
+      }
     } catch {
-      return { kind: this.kind, running: false, modelsCount: this.processes.size, port: targetPort, version: null, healthy: false }
+      return {
+        kind: this.kind,
+        running: false,
+        modelsCount: this.processes.size,
+        port: targetPort,
+        version: null,
+        healthy: false,
+        ...(memoryMb !== undefined ? { memoryMb } : {}),
+      }
     }
   }
 

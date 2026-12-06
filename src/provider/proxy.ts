@@ -35,6 +35,100 @@ interface UsageLike {
   total_tokens?: number
 }
 
+export interface EngineTimings {
+  prompt_per_second?: number
+  predicted_per_second?: number
+  prompt_ms?: number
+  predicted_ms?: number
+  predicted_n?: number
+  prompt_n?: number
+}
+
+/**
+ * Returns true if the given SSE chunk/line (or raw JSON payload) contains at least one
+ * non-empty `choices[].delta.content` or `choices[].delta.reasoning_content` string.
+ * Empty/role-only deltas such as `{ role: "assistant" }` or `{}` return false.
+ */
+export function hasTokenDelta(chunkText: string): boolean {
+  if (!chunkText) return false
+  const lines = chunkText.split("\n")
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    let payload: string
+    if (trimmed.startsWith("data:")) {
+      payload = trimmed.slice(5).trim()
+    } else if (trimmed.startsWith("{")) {
+      payload = trimmed
+    } else {
+      continue
+    }
+    if (!payload || payload === "[DONE]") continue
+    try {
+      const parsed = JSON.parse(payload) as {
+        choices?: Array<{ delta?: { content?: unknown; reasoning_content?: unknown } }>
+      }
+      if (!Array.isArray(parsed.choices)) continue
+      for (const choice of parsed.choices) {
+        const delta = choice?.delta
+        if (!delta) continue
+        if (typeof delta.content === "string" && delta.content.length > 0) return true
+        if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) return true
+      }
+    } catch {
+      // Ignore malformed/partial JSON lines
+    }
+  }
+  return false
+}
+
+/**
+ * Extracts a llama-server `timings` object from either a parsed response JSON object
+ * or an accumulated SSE stream tail string.
+ */
+export function extractTimings(dataOrTail: unknown): EngineTimings | undefined {
+  if (typeof dataOrTail === "object" && dataOrTail !== null) {
+    if ("timings" in dataOrTail) {
+      const timings = (dataOrTail as { timings?: unknown }).timings
+      if (timings && typeof timings === "object") {
+        return timings as EngineTimings
+      }
+    }
+    return undefined
+  }
+  if (typeof dataOrTail !== "string") return undefined
+
+  const idx = dataOrTail.lastIndexOf('"timings"')
+  if (idx === -1) return undefined
+  const open = dataOrTail.indexOf("{", idx)
+  if (open === -1) return undefined
+
+  let depth = 0
+  let close = -1
+  for (let i = open; i < dataOrTail.length; i++) {
+    const ch = dataOrTail[i]
+    if (ch === "{") depth++
+    else if (ch === "}") {
+      depth--
+      if (depth === 0) {
+        close = i
+        break
+      }
+    }
+  }
+  if (close === -1) return undefined
+
+  try {
+    const parsed = JSON.parse(dataOrTail.slice(open, close + 1)) as unknown
+    if (parsed && typeof parsed === "object") {
+      return parsed as EngineTimings
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
 function extractUsage(data: unknown): UsageLike | undefined {
   if (typeof data === "object" && data !== null && "usage" in data) {
     const usage = (data as { usage?: UsageLike }).usage
@@ -154,20 +248,60 @@ export async function proxyToEngine(
       const reader = response.body!.getReader()
       const decoder = new TextDecoder()
       let tail = ""
+      let sseBuffer = ""
       let firstTokenTs: number | undefined
+      let firstChunkTs: number | undefined
       const stream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           const { done, value } = await reader.read()
           if (done) {
             controller.close()
-            const totalMs = Date.now() - startedAt
-            const ttftMs = firstTokenTs ? firstTokenTs - startedAt : undefined
-            const genMs = firstTokenTs ? Date.now() - firstTokenTs : totalMs
+            const flushed = decoder.decode()
+            if (flushed) {
+              tail += flushed
+              if (tail.length > 16_384) tail = tail.slice(-16_384)
+              sseBuffer += flushed
+            }
+            if (!firstTokenTs && sseBuffer.length > 0 && hasTokenDelta(sseBuffer)) {
+              firstTokenTs = Date.now()
+            }
+
+            const now = Date.now()
+            const totalMs = now - startedAt
+            const effectiveFirstTokenTs = firstTokenTs ?? firstChunkTs
             const usage = extractStreamUsage(tail)
-            const inTokens = usage?.prompt_tokens ?? inputTokens
-            const outTokens = usage?.completion_tokens
-            const promptTps = inTokens && ttftMs && ttftMs > 0 ? Number(((inTokens / ttftMs) * 1000).toFixed(2)) : undefined
-            const completionTps = outTokens && genMs > 0 ? Number(((outTokens / genMs) * 1000).toFixed(2)) : undefined
+            const timings = extractTimings(tail)
+
+            const ttftMs =
+              effectiveFirstTokenTs !== undefined
+                ? effectiveFirstTokenTs - startedAt
+                : typeof timings?.prompt_ms === "number" && timings.prompt_ms >= 0
+                  ? Number(timings.prompt_ms.toFixed(2))
+                  : undefined
+            const genMs = effectiveFirstTokenTs !== undefined ? Math.max(1, now - effectiveFirstTokenTs) : Math.max(1, totalMs)
+
+            const inTokens = usage?.prompt_tokens ?? timings?.prompt_n ?? inputTokens
+            const outTokens = usage?.completion_tokens ?? timings?.predicted_n
+            const totalTokens =
+              usage?.total_tokens ?? (inTokens !== undefined && outTokens !== undefined ? inTokens + outTokens : undefined)
+
+            const wallPromptTps =
+              inTokens && ttftMs !== undefined
+                ? Number(((inTokens / Math.max(1, ttftMs)) * 1000).toFixed(2))
+                : undefined
+            const wallCompletionTps =
+              outTokens && genMs > 0
+                ? Number(((outTokens / genMs) * 1000).toFixed(2))
+                : undefined
+
+            const promptTps =
+              typeof timings?.prompt_per_second === "number" && timings.prompt_per_second > 0
+                ? Number(timings.prompt_per_second.toFixed(2))
+                : wallPromptTps
+            const completionTps =
+              typeof timings?.predicted_per_second === "number" && timings.predicted_per_second > 0
+                ? Number(timings.predicted_per_second.toFixed(2))
+                : wallCompletionTps
 
             emitResponse({
               request_id: requestId,
@@ -175,18 +309,31 @@ export async function proxyToEngine(
               status: 200,
               input_tokens: inTokens,
               output_tokens: outTokens,
-              total_tokens: usage?.total_tokens,
+              total_tokens: totalTokens,
               ttft_ms: ttftMs,
               prompt_tps: promptTps,
               completion_tps: completionTps,
             })
             return
           }
-          if (!firstTokenTs) {
-            firstTokenTs = Date.now()
+          const chunkText = decoder.decode(value, { stream: true })
+          if (!firstChunkTs && chunkText.length > 0) {
+            firstChunkTs = Date.now()
           }
-          tail += decoder.decode(value, { stream: true })
+          tail += chunkText
           if (tail.length > 16_384) tail = tail.slice(-16_384)
+          if (!firstTokenTs) {
+            sseBuffer += chunkText
+            const lines = sseBuffer.split("\n")
+            sseBuffer = lines.pop() ?? ""
+            for (const line of lines) {
+              if (hasTokenDelta(line)) {
+                firstTokenTs = Date.now()
+                sseBuffer = ""
+                break
+              }
+            }
+          }
           controller.enqueue(value)
         },
         cancel() {
@@ -204,10 +351,26 @@ export async function proxyToEngine(
 
     const data = (await response.json()) as Record<string, unknown>
     const usage = extractUsage(data)
+    const timings = extractTimings(data)
     const totalMs = Date.now() - startedAt
-    const inTokens = usage?.prompt_tokens ?? inputTokens
-    const outTokens = usage?.completion_tokens
-    const completionTps = outTokens && totalMs > 0 ? Number(((outTokens / totalMs) * 1000).toFixed(2)) : undefined
+    const inTokens = usage?.prompt_tokens ?? timings?.prompt_n ?? inputTokens
+    const outTokens = usage?.completion_tokens ?? timings?.predicted_n
+    const totalTokens =
+      usage?.total_tokens ?? (inTokens !== undefined && outTokens !== undefined ? inTokens + outTokens : undefined)
+    const ttftMs =
+      typeof timings?.prompt_ms === "number" && timings.prompt_ms >= 0
+        ? Number(timings.prompt_ms.toFixed(2))
+        : undefined
+    const promptTps =
+      typeof timings?.prompt_per_second === "number" && timings.prompt_per_second > 0
+        ? Number(timings.prompt_per_second.toFixed(2))
+        : undefined
+    const completionTps =
+      typeof timings?.predicted_per_second === "number" && timings.predicted_per_second > 0
+        ? Number(timings.predicted_per_second.toFixed(2))
+        : outTokens
+          ? Number(((outTokens / Math.max(1, totalMs)) * 1000).toFixed(2))
+          : undefined
 
     emitResponse({
       request_id: requestId,
@@ -215,7 +378,9 @@ export async function proxyToEngine(
       status: 200,
       input_tokens: inTokens,
       output_tokens: outTokens,
-      total_tokens: usage?.total_tokens,
+      total_tokens: totalTokens,
+      ttft_ms: ttftMs,
+      prompt_tps: promptTps,
       completion_tps: completionTps,
     })
     return new Response(JSON.stringify(data), {

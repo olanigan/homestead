@@ -3,6 +3,7 @@ import { resolve } from "node:path"
 import { createServer, type AddressInfo } from "node:net"
 import { LlamaCppAdapter } from "../engines/index.js"
 import { ObsDb } from "../observability/db.js"
+import { runBenchmarkStream } from "./service.js"
 import type { ModelRecord, ServeOptions } from "../types.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 
@@ -43,77 +44,22 @@ async function executeCompletion(
   prompt: string,
   maxTokens: number
 ): Promise<RunMetrics> {
-  const startedAt = Date.now()
-  const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: "homestead",
-      messages: [{ role: "user", content: prompt }],
-      max_tokens: maxTokens,
-      temperature: 0,
-      stream: true,
-      stream_options: { include_usage: true },
-    }),
+  const summary = await runBenchmarkStream({
+    endpoint: `http://127.0.0.1:${port}/v1`,
+    modelName: "homestead",
+    prompt,
+    maxTokens,
+    runs: 1,
+    temperature: 0,
   })
-
-  if (!res.ok || !res.body) {
-    throw new Error(`HTTP error ${res.status}: ${await res.text()}`)
-  }
-
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let firstTokenTs = 0
-  let outputTokens = 0
-  let promptTokens = Math.max(1, Math.round(prompt.length / 4)) // fallback approx
-  let serverPromptTps: number | undefined
-  let serverCompletionTps: number | undefined
-  let serverTtftMs: number | undefined
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    const chunk = decoder.decode(value, { stream: true })
-    if (!firstTokenTs) {
-      firstTokenTs = Date.now()
-    }
-    const lines = chunk.split("\n")
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue
-      const dataStr = line.slice(6).trim()
-      if (dataStr === "[DONE]") continue
-      try {
-        const parsed = JSON.parse(dataStr)
-        const delta = parsed.choices?.[0]?.delta
-        if (delta?.content || delta?.reasoning_content) {
-          outputTokens++
-        }
-        if (parsed.usage) {
-          if (parsed.usage.prompt_tokens) promptTokens = parsed.usage.prompt_tokens
-          if (parsed.usage.completion_tokens) outputTokens = parsed.usage.completion_tokens
-        }
-        if (parsed.timings) {
-          if (parsed.timings.prompt_per_second) serverPromptTps = Number(parsed.timings.prompt_per_second.toFixed(1))
-          if (parsed.timings.predicted_per_second) serverCompletionTps = Number(parsed.timings.predicted_per_second.toFixed(1))
-          if (parsed.timings.prompt_ms) serverTtftMs = Number(parsed.timings.prompt_ms.toFixed(1))
-        }
-      } catch {}
-    }
-  }
-
-  const totalMs = Date.now() - startedAt
-  const ttftMs = serverTtftMs ?? (firstTokenTs ? firstTokenTs - startedAt : totalMs)
-  const genMs = Math.max(1, totalMs - (firstTokenTs ? firstTokenTs - startedAt : 0))
-  const promptTps = serverPromptTps ?? Number(((promptTokens / (ttftMs / 1000))).toFixed(1))
-  const completionTps = serverCompletionTps ?? Number(((outputTokens / (genMs / 1000))).toFixed(1))
-
+  const run = summary.runs[0]!
   return {
-    ttftMs,
-    promptTps,
-    completionTps,
-    totalMs,
-    inputTokens: promptTokens,
-    outputTokens,
+    ttftMs: run.ttftMs,
+    promptTps: run.promptTps,
+    completionTps: run.completionTps,
+    totalMs: run.totalMs,
+    inputTokens: run.promptTokens,
+    outputTokens: run.completionTokens,
   }
 }
 
