@@ -12,6 +12,14 @@ export interface GgufMetadata {
   architecture?: string
   file_type?: number
   name?: string
+  block_count?: number
+  head_count?: number
+  head_count_kv?: number
+  key_length?: number
+  value_length?: number
+  embedding_length?: number
+  expert_count?: number
+  expert_used_count?: number
 }
 
 const HEADER_SIZE = 24
@@ -174,6 +182,14 @@ export function readGgufMetadata(filepath: string): GgufMetadata | null {
         else if (key === "general.name" && typeof value === "string") meta.name = value
         else if (key === "general.file_type" && typeof value === "number") meta.file_type = value
         else if (key.endsWith(".context_length") && typeof value === "number") meta.context_length = value
+        else if (key.endsWith(".block_count") && typeof value === "number") meta.block_count = value
+        else if (key.endsWith(".attention.head_count") && typeof value === "number") meta.head_count = value
+        else if (key.endsWith(".attention.head_count_kv") && typeof value === "number") meta.head_count_kv = value
+        else if (key.endsWith(".attention.key_length") && typeof value === "number") meta.key_length = value
+        else if (key.endsWith(".attention.value_length") && typeof value === "number") meta.value_length = value
+        else if (key.endsWith(".embedding_length") && typeof value === "number") meta.embedding_length = value
+        else if (key.endsWith(".expert_count") && typeof value === "number") meta.expert_count = value
+        else if (key.endsWith(".expert_used_count") && typeof value === "number") meta.expert_used_count = value
       } catch {
         break
       }

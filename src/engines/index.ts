@@ -7,6 +7,7 @@ import { createServer } from "node:net"
 import type { ModelRecord, EngineAdapter, ServingProcess, EngineStatus, StreamEvent, ChatOptions, ServeOptions } from "../types.js"
 import { globalEmitter } from "../observability/emitter.js"
 import { addServer, removeServer, loadServers } from "../core/server-state.js"
+import { resolveServeOptions } from "../core/profiles.js"
 
 import { ModalEngineAdapter } from "./modal.js"
 import { RemoteOpenAIAdapter } from "./remote.js"
@@ -45,6 +46,70 @@ export function getPhysicalCpuCount(): number {
     return logical.length
   }
   return Math.max(1, Math.floor(logical.length / 2))
+}
+
+export function buildLlamaArgs(
+  binArgs: string[],
+  model: ModelRecord,
+  modelPath: string,
+  host: string,
+  port: number,
+  opts?: ServeOptions,
+): { argv: string[]; ctxSize: number } {
+  const resolvedOpts = opts?.profile ? resolveServeOptions(model, opts) : opts
+  const ctxSize =
+    typeof resolvedOpts?.ctxSize === "number" && resolvedOpts.ctxSize > 0
+      ? resolvedOpts.ctxSize
+      : resolveCtxSize(model)
+  const argv: string[] = [
+    ...binArgs,
+    "--model", modelPath,
+    "--host", host,
+    "--port", String(port),
+    "--ctx-size", String(ctxSize),
+    "--jinja",
+    "--no-webui",
+  ]
+
+  const threads = resolvedOpts?.threads ?? getPhysicalCpuCount()
+  argv.push("--threads", String(threads))
+
+  const ngl =
+    resolvedOpts?.gpuLayers === "all"
+      ? 99
+      : typeof resolvedOpts?.gpuLayers === "number"
+        ? resolvedOpts.gpuLayers
+        : 99
+  argv.push("-ngl", String(ngl))
+
+  if (resolvedOpts?.batchSize) {
+    argv.push("--batch-size", String(resolvedOpts.batchSize))
+  }
+  if (resolvedOpts?.ubatchSize) {
+    argv.push("--ubatch-size", String(resolvedOpts.ubatchSize))
+  }
+  if (resolvedOpts?.flashAttn !== undefined) {
+    argv.push("--flash-attn", resolvedOpts.flashAttn ? "on" : "off")
+  } else if (platform() === "darwin") {
+    argv.push("--flash-attn", "on")
+  }
+  if (resolvedOpts?.cacheTypeK) {
+    argv.push("--cache-type-k", resolvedOpts.cacheTypeK)
+  }
+  if (resolvedOpts?.cacheTypeV) {
+    argv.push("--cache-type-v", resolvedOpts.cacheTypeV)
+  }
+  if (resolvedOpts?.parallel) {
+    argv.push("--parallel", String(resolvedOpts.parallel))
+  }
+  if (resolvedOpts?.draftModel) {
+    argv.push("--model-draft", resolve(resolvedOpts.draftModel))
+  }
+  if (typeof resolvedOpts?.nCpuMoe === "number" && resolvedOpts.nCpuMoe > 0) {
+    argv.push("--n-cpu-moe", String(resolvedOpts.nCpuMoe))
+  }
+
+  return { argv, ctxSize }
 }
 
 // A running process launched before metadata-derived ctx-size was known (or
@@ -314,50 +379,7 @@ export class LlamaCppAdapter implements EngineAdapter {
     const resolvedArgs = this.resolved?.args ?? []
     const host = "127.0.0.1"
     const modelPath = modelPathOverride ?? resolve(model.path)
-    const ctxSize = resolveCtxSize(model)
-    const argv: string[] = [
-      ...resolvedArgs,
-      "--model", modelPath,
-      "--host", host,
-      "--port", String(port),
-      "--ctx-size", String(ctxSize),
-      "--jinja",
-      "--no-webui",
-    ]
-
-    const threads = opts?.threads ?? getPhysicalCpuCount()
-    argv.push("--threads", String(threads))
-
-    const ngl = opts?.gpuLayers !== undefined
-      ? opts.gpuLayers
-      : (model.quantization ? parseInt(model.quantization.replace(/[^0-9]/g, "")) || 99 : 99)
-    argv.push("-ngl", String(ngl))
-
-    if (opts?.batchSize) {
-      argv.push("--batch-size", String(opts.batchSize))
-    }
-    if (opts?.ubatchSize) {
-      argv.push("--ubatch-size", String(opts.ubatchSize))
-    }
-    if (opts?.flashAttn !== undefined) {
-      argv.push("--flash-attn", opts.flashAttn ? "on" : "off")
-    } else if (platform() === "darwin") {
-      argv.push("--flash-attn", "on")
-    }
-    if (opts?.cacheTypeK) {
-      argv.push("--cache-type-k", opts.cacheTypeK)
-    }
-    if (opts?.cacheTypeV) {
-      argv.push("--cache-type-v", opts.cacheTypeV)
-    }
-    if (opts?.parallel) {
-      argv.push("--parallel", String(opts.parallel))
-    }
-    if (opts?.draftModel) {
-      argv.push("--model-draft", resolve(opts.draftModel))
-    }
-
-    return argv
+    return buildLlamaArgs(resolvedArgs, model, modelPath, host, port, opts).argv
   }
 
   async serve(model: ModelRecord, port: number, opts?: ServeOptions): Promise<ServingProcess> {
@@ -397,8 +419,14 @@ export class LlamaCppAdapter implements EngineAdapter {
     const resolved = resolveLlamaBin()
     this.resolved = resolved ?? this.resolved
 
-    const ctxSize = resolveCtxSize(model)
-    const argv = this.buildArgv(model, resolvedPort, opts, modelPath)
+    const { argv, ctxSize } = buildLlamaArgs(
+      this.resolved.args,
+      model,
+      modelPath,
+      host,
+      resolvedPort,
+      opts,
+    )
 
     const proc = spawn(this.resolved.bin, argv, opts?.detach ? { stdio: "ignore", detached: true } : { stdio: "pipe" })
     if (opts?.detach) proc.unref()

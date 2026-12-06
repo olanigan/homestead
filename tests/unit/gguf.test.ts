@@ -137,6 +137,37 @@ describe("readGgufMetadata", () => {
     const meta = readGgufMetadata(path)
     expect(meta?.context_length).toBe(4096)
   })
+
+  test("extracts KV-cache and MoE architecture metadata keys", () => {
+    const path = join(dir, "kv-moe.gguf")
+    writeFileSync(
+      path,
+      buildGguf([
+        ["string", "general.architecture", "qwen3moe"],
+        ["uint32", "qwen3moe.context_length", 131072],
+        ["uint32", "qwen3moe.block_count", 48],
+        ["uint32", "qwen3moe.attention.head_count", 32],
+        ["uint32", "qwen3moe.attention.head_count_kv", 4],
+        ["uint32", "qwen3moe.attention.key_length", 128],
+        ["uint32", "qwen3moe.attention.value_length", 128],
+        ["uint32", "qwen3moe.embedding_length", 2048],
+        ["uint32", "qwen3moe.expert_count", 128],
+        ["uint32", "qwen3moe.expert_used_count", 8],
+      ]),
+    )
+    const meta = readGgufMetadata(path)
+    expect(meta).not.toBeNull()
+    expect(meta?.architecture).toBe("qwen3moe")
+    expect(meta?.context_length).toBe(131072)
+    expect(meta?.block_count).toBe(48)
+    expect(meta?.head_count).toBe(32)
+    expect(meta?.head_count_kv).toBe(4)
+    expect(meta?.key_length).toBe(128)
+    expect(meta?.value_length).toBe(128)
+    expect(meta?.embedding_length).toBe(2048)
+    expect(meta?.expert_count).toBe(128)
+    expect(meta?.expert_used_count).toBe(8)
+  })
 })
 
 describe("estimateParameterCount", () => {

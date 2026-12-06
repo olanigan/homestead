@@ -24,10 +24,15 @@ export interface ModelRecord {
   updatedAt: string
 }
 
+export type ServeProfileName = "default" | "coding" | "fast"
+
 export interface ServeOptions {
   detach?: boolean
+  profile?: ServeProfileName
+  ctxSize?: number
+  nCpuMoe?: number
   threads?: number
-  gpuLayers?: number
+  gpuLayers?: number | "all"
   batchSize?: number
   ubatchSize?: number
   flashAttn?: boolean

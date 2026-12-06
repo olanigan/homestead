@@ -4,7 +4,8 @@ import { Command } from "commander"
 import type { ModelSource, ModelRecord, ServingProcess, ServeOptions } from "../types.js"
 import { Registry } from "../core/registry.js"
 import { discoverAll } from "../core/scanner.js"
-import { engineManager } from "../engines/index.js"
+import { engineManager, resolveCtxSize } from "../engines/index.js"
+import { formatProfileSummary, isServeProfileName, resolveServeOptions } from "../core/profiles.js"
 import { ObsDb } from "../observability/db.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 import { resolveProxyUrl } from "../provider/proxy.js"
@@ -196,6 +197,9 @@ export function registerCli(program: Command): void {
     .argument("<name>", "Model name or ID")
     .option("-p, --port <port>", "Port to serve on", "8080")
     .option("-d, --detach", "Detach after the server is healthy and exit the CLI")
+    .option("--profile <profile>", "Serving profile preset (default, coding, fast)")
+    .option("-c, --ctx-size <tokens>", "Context window size in tokens")
+    .option("--n-cpu-moe <layers>", "Number of MoE layers to keep on CPU (llama.cpp --n-cpu-moe)")
     .option("-t, --threads <threads>", "Number of CPU threads for inference")
     .option("--ngl, --gpu-layers <layers>", "Number of layers to offload to GPU/Metal")
     .option("-b, --batch-size <size>", "Prompt batch size")
@@ -208,6 +212,9 @@ export function registerCli(program: Command): void {
     .action(async (name: string, opts: {
       port: string
       detach?: boolean
+      profile?: string
+      ctxSize?: string
+      nCpuMoe?: string
       threads?: string
       gpuLayers?: string
       ngl?: string
@@ -226,9 +233,35 @@ export function registerCli(program: Command): void {
       const serveOpts: ServeOptions = {
         detach: opts.detach,
       }
+      if (opts.profile !== undefined) {
+        const normalizedProfile = opts.profile.toLowerCase()
+        if (!isServeProfileName(normalizedProfile)) {
+          logger.error(`Invalid --profile "${opts.profile}". Expected "default", "coding", or "fast".`)
+          process.exit(1)
+        }
+        serveOpts.profile = normalizedProfile
+      }
+      if (opts.ctxSize !== undefined) {
+        const parsedCtx = parseInt(opts.ctxSize, 10)
+        if (!Number.isFinite(parsedCtx) || parsedCtx <= 0) {
+          logger.error(`Invalid --ctx-size "${opts.ctxSize}". Expected a positive integer.`)
+          process.exit(1)
+        }
+        serveOpts.ctxSize = parsedCtx
+      }
+      if (opts.nCpuMoe !== undefined) {
+        const parsedMoe = parseInt(opts.nCpuMoe, 10)
+        if (!Number.isFinite(parsedMoe) || parsedMoe < 0) {
+          logger.error(`Invalid --n-cpu-moe "${opts.nCpuMoe}". Expected a non-negative integer.`)
+          process.exit(1)
+        }
+        serveOpts.nCpuMoe = parsedMoe
+      }
       if (opts.threads !== undefined) serveOpts.threads = parseInt(opts.threads, 10)
       const gpuLayersVal = opts.gpuLayers ?? opts.ngl
-      if (gpuLayersVal !== undefined) serveOpts.gpuLayers = parseInt(gpuLayersVal, 10)
+      if (gpuLayersVal !== undefined) {
+        serveOpts.gpuLayers = gpuLayersVal.toLowerCase() === "all" ? "all" : parseInt(gpuLayersVal, 10)
+      }
       if (opts.batchSize !== undefined) serveOpts.batchSize = parseInt(opts.batchSize, 10)
       const ubatchVal = opts.ubatchSize ?? opts.ub
       if (ubatchVal !== undefined) serveOpts.ubatchSize = parseInt(ubatchVal, 10)
@@ -240,9 +273,14 @@ export function registerCli(program: Command): void {
       if (npVal !== undefined) serveOpts.parallel = parseInt(npVal, 10)
       if (opts.draftModel !== undefined) serveOpts.draftModel = opts.draftModel
 
+      const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
       logger.log(`Starting ${model.name} via ${engine.name} on port ${opts.port}...`)
+      if (serveOpts.profile) {
+        const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
+        logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+      }
       try {
-        const proc = await engine.serve(model, parseInt(opts.port, 10), serveOpts)
+        const proc = await engine.serve(model, parseInt(opts.port, 10), finalServeOpts)
         registry.updateStatus(model.id, "serving")
         logger.log(`  Serving at ${proc.endpoint}`)
         logger.log(`  PID: ${proc.pid}`)
@@ -264,6 +302,12 @@ export function registerCli(program: Command): void {
     .option("--prompt <prompt>", "Prompt for benchmarking", "Explain quantum computing in 3 simple paragraphs.")
     .option("--max-tokens <tokens>", "Maximum tokens to generate", "128")
     .option("--runs <runs>", "Number of benchmark iterations", "3")
+    .option("--profile <profile>", "Serving profile preset (default, coding, fast)")
+    .option("-c, --ctx-size <tokens>", "Context window size in tokens")
+    .option("--ngl, --gpu-layers <layers>", "Number of layers to offload to GPU/Metal")
+    .option("--cache-type-k <type>", "KV cache quantization type for K (f16, q8_0, q4_0, etc.)")
+    .option("--cache-type-v <type>", "KV cache quantization type for V (f16, q8_0, q4_0, etc.)")
+    .option("--n-cpu-moe <layers>", "Number of MoE layers to keep on CPU (llama.cpp --n-cpu-moe)")
     .option("-t, --threads <threads>", "Number of CPU threads for inference")
     .option("-b, --batch-size <size>", "Prompt batch size")
     .option("--ub, --ubatch-size <size>", "Physical micro-batch size")
@@ -275,6 +319,13 @@ export function registerCli(program: Command): void {
       prompt: string
       maxTokens: string
       runs: string
+      profile?: string
+      ctxSize?: string
+      gpuLayers?: string
+      ngl?: string
+      cacheTypeK?: string
+      cacheTypeV?: string
+      nCpuMoe?: string
       threads?: string
       batchSize?: string
       ubatchSize?: string
@@ -290,6 +341,36 @@ export function registerCli(program: Command): void {
       const runsCount = Math.max(1, parseInt(opts.runs, 10) || 3)
 
       const serveOpts: ServeOptions = {}
+      if (opts.profile !== undefined) {
+        const normalizedProfile = opts.profile.toLowerCase()
+        if (!isServeProfileName(normalizedProfile)) {
+          logger.error(`Invalid --profile "${opts.profile}". Expected "default", "coding", or "fast".`)
+          process.exit(1)
+        }
+        serveOpts.profile = normalizedProfile
+      }
+      if (opts.ctxSize !== undefined) {
+        const parsedCtx = parseInt(opts.ctxSize, 10)
+        if (!Number.isFinite(parsedCtx) || parsedCtx <= 0) {
+          logger.error(`Invalid --ctx-size "${opts.ctxSize}". Expected a positive integer.`)
+          process.exit(1)
+        }
+        serveOpts.ctxSize = parsedCtx
+      }
+      const gpuLayersVal = opts.gpuLayers ?? opts.ngl
+      if (gpuLayersVal !== undefined) {
+        serveOpts.gpuLayers = gpuLayersVal.toLowerCase() === "all" ? "all" : parseInt(gpuLayersVal, 10)
+      }
+      if (opts.cacheTypeK !== undefined) serveOpts.cacheTypeK = opts.cacheTypeK
+      if (opts.cacheTypeV !== undefined) serveOpts.cacheTypeV = opts.cacheTypeV
+      if (opts.nCpuMoe !== undefined) {
+        const parsedMoe = parseInt(opts.nCpuMoe, 10)
+        if (!Number.isFinite(parsedMoe) || parsedMoe < 0) {
+          logger.error(`Invalid --n-cpu-moe "${opts.nCpuMoe}". Expected a non-negative integer.`)
+          process.exit(1)
+        }
+        serveOpts.nCpuMoe = parsedMoe
+      }
       if (opts.threads !== undefined) serveOpts.threads = parseInt(opts.threads, 10)
       if (opts.batchSize !== undefined) serveOpts.batchSize = parseInt(opts.batchSize, 10)
       const ubatchVal = opts.ubatchSize ?? opts.ub
@@ -297,10 +378,15 @@ export function registerCli(program: Command): void {
       const faVal = opts.flashAttn ?? opts.fa
       if (faVal !== undefined) serveOpts.flashAttn = faVal
 
+      const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
       logger.log(`\nBenchmarking ${model.name} (${runsCount} runs, max_tokens: ${maxTokens})...`)
+      if (serveOpts.profile) {
+        const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
+        logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+      }
       let proc: ServingProcess | null = null
       try {
-        proc = await engine.serve(model, port, serveOpts)
+        proc = await engine.serve(model, port, finalServeOpts)
         const targetUrl = resolveProxyUrl(proc.endpoint, "/v1/chat/completions")
 
         const runResults: Array<{
@@ -400,7 +486,7 @@ export function registerCli(program: Command): void {
           model_id: model.id,
           model_name: model.name,
           label: opts.label || `${runResults.length} Runs Avg (-t ${serveOpts.threads ?? "auto"})`,
-          config: { ...serveOpts },
+          config: { ...finalServeOpts },
           workload: { promptLength: opts.prompt.length, maxTokens, runs: runsCount },
           prompt_tokens: lastRun?.promptTokens,
           output_tokens: lastRun?.completionTokens,
@@ -501,6 +587,206 @@ export function registerCli(program: Command): void {
         for (const p of processes) {
           logger.log(`  ${p.modelId} \u2192 ${p.endpoint} (pid ${p.pid})`)
         }
+      }
+    })
+
+  program
+    .command("fit")
+    .description("Check hardware fit and recommend quantization for a model or HuggingFace repo")
+    .argument("<target>", "Local model name/ID, .gguf path, or HuggingFace repo (hf://org/repo or org/repo)")
+    .option("--ctx <tokens>", "Context window size in tokens (default: 65536 for coding, 32768 for chat)")
+    .option("--kv-quant <quant>", "KV cache quantization: f16, q8_0, or q4_0 (default: q8_0 for coding, f16 for chat)")
+    .option("--task <task>", "Target workload: coding or chat", "coding")
+    .option("--json", "Emit JSON")
+    .action(async (target: string, opts: { ctx?: string; kvQuant?: string; task?: string; json?: boolean }) => {
+      const taskRaw = (opts.task ?? "coding").toLowerCase()
+      if (taskRaw !== "coding" && taskRaw !== "chat") {
+        logger.error(`Invalid --task "${opts.task}". Expected "coding" or "chat".`)
+        process.exit(1)
+      }
+      const task = taskRaw as "coding" | "chat"
+
+      const defaultCtx = task === "coding" ? 65536 : 32768
+      const ctxSize = opts.ctx ? parseInt(opts.ctx, 10) : defaultCtx
+      if (!Number.isFinite(ctxSize) || ctxSize <= 0) {
+        logger.error(`Invalid --ctx "${opts.ctx}". Expected a positive integer.`)
+        process.exit(1)
+      }
+
+      const defaultKvQuant = task === "coding" ? "q8_0" : "f16"
+      const kvQuantRaw = (opts.kvQuant ?? defaultKvQuant).toLowerCase()
+      if (kvQuantRaw !== "f16" && kvQuantRaw !== "q8_0" && kvQuantRaw !== "q4_0") {
+        logger.error(`Invalid --kv-quant "${opts.kvQuant}". Expected "f16", "q8_0", or "q4_0".`)
+        process.exit(1)
+      }
+      const kvQuant = kvQuantRaw as "f16" | "q8_0" | "q4_0"
+
+      const { detectHardware } = await import("../core/hardware.js")
+      const {
+        archHintFromGguf,
+        fetchHfArchHint,
+        formatFitBadge,
+        parseParameterCountB,
+        rankVariantsForHardware,
+      } = await import("../core/fit.js")
+
+      const hw = detectHardware()
+      const registered = registry.get(target)
+      const isLocalFile = !registered && existsSync(target)
+      const isHfTarget = !registered && !isLocalFile && (target.startsWith("hf://") || target.includes("/"))
+
+      let variants: Array<{ name: string; weightsBytes: number; quant?: string | null; shardCount?: number }> = []
+      let archHint = null
+      let sourceKind: "hf" | "local" = "local"
+      let hfRepo: string | null = null
+
+      if (registered) {
+        let modelPath = registered.path
+        if (registered.source === "hf-hub" && registered.format === "gguf" && !/\.gguf$/i.test(modelPath)) {
+          const { resolveHfGgufPath } = await import("../scanners/hf-hub.js")
+          const resolved = resolveHfGgufPath(modelPath)
+          if (resolved) modelPath = resolved
+        }
+        const { readGgufMetadata } = await import("../core/gguf.js")
+        const meta = existsSync(modelPath) && /\.gguf$/i.test(modelPath) ? readGgufMetadata(modelPath) : null
+        archHint = archHintFromGguf(meta, registered.name)
+        variants = [
+          {
+            name: registered.name,
+            weightsBytes: registered.sizeBytes,
+            quant: registered.quantization,
+          },
+        ]
+      } else if (isLocalFile) {
+        const resolvedPath = resolve(target)
+        const stat = statSync(resolvedPath)
+        const baseName = resolvedPath.split("/").pop() || target
+        const { readGgufMetadata } = await import("../core/gguf.js")
+        const meta = /\.gguf$/i.test(resolvedPath) ? readGgufMetadata(resolvedPath) : null
+        archHint = archHintFromGguf(meta, baseName)
+        variants = [
+          {
+            name: baseName,
+            weightsBytes: stat.size,
+          },
+        ]
+      } else if (isHfTarget) {
+        sourceKind = "hf"
+        hfRepo = target.replace(/^hf:\/\//, "")
+        const token = process.env.HF_TOKEN
+        const { listGgufFiles, groupGgufVariants } = await import("../core/hf-download.js")
+        const [files, fetchedArch] = await Promise.all([
+          listGgufFiles(hfRepo, token),
+          fetchHfArchHint(hfRepo, token),
+        ])
+        const grouped = groupGgufVariants(files)
+        if (grouped.length === 0) {
+          if (opts.json) {
+            logger.log(JSON.stringify({ hardware: hw, target, ctxSize, kvQuant, task, variants: [], recommended: null }, null, 2))
+            return
+          }
+          logger.log(`  No GGUF files found in ${hfRepo}.`)
+          return
+        }
+        const paramB = parseParameterCountB(hfRepo)
+        archHint = fetchedArch ?? (paramB !== undefined ? { parameterCountB: paramB } : null)
+        variants = grouped.map((v) => ({
+          name: v.name,
+          weightsBytes: v.totalSize,
+          shardCount: v.shardCount,
+        }))
+      } else {
+        logger.error(`Target not found: ${target}. Provide a local model name/ID, .gguf path, or HF repo (org/repo).`)
+        process.exit(1)
+      }
+
+      const assessments = rankVariantsForHardware(variants, hw, {
+        arch: archHint,
+        ctxSize,
+        kvQuant,
+        task,
+      })
+
+      const recommended =
+        assessments.find((a) => a.verdict === "optimal") ??
+        assessments.find((a) => a.verdict === "fits") ??
+        assessments.find((a) => a.verdict === "tight") ??
+        null
+
+      if (opts.json) {
+        logger.log(
+          JSON.stringify(
+            {
+              hardware: hw,
+              target,
+              ctxSize,
+              kvQuant,
+              task,
+              variants: assessments,
+              recommended,
+            },
+            null,
+            2
+          )
+        )
+        return
+      }
+
+      const hwSummary = hw.unifiedMemory
+        ? `${hw.cpuModel} (${hw.cpuCores} cores) · ${formatBytes(hw.totalRamBytes)} unified · ${formatBytes(hw.gpuBudgetBytes)} GPU budget`
+        : hw.gpus.length > 0
+          ? `${hw.gpus.map((g) => g.name).join(" + ")} · ${formatBytes(hw.gpuBudgetBytes)} VRAM budget · ${formatBytes(hw.totalRamBytes)} RAM`
+          : `${hw.cpuModel} (${hw.cpuCores} cores) · CPU-only · ${formatBytes(hw.totalBudgetBytes)} RAM budget`
+
+      logger.log(`\n  Hardware: ${hwSummary}`)
+      logger.log(`  Target:   ${hfRepo ?? target} · ctx ${ctxSize} · kv ${kvQuant} · task ${task}\n`)
+
+      logger.log(`  ${"QUANT".padEnd(16)} ${"SIZE".padEnd(10)} ${"EST RAM".padEnd(10)} ${"FIT".padEnd(11)} ${"NOTES"}`)
+      logger.log(`  ${"─".repeat(16)} ${"─".repeat(10)} ${"─".repeat(10)} ${"─".repeat(11)} ${"─".repeat(36)}`)
+      for (const a of assessments) {
+        const quantLabel = a.quant ?? (a.name.split("/").pop() ?? a.name).slice(0, 14)
+        const sizeStr = formatBytes(a.weightsBytes)
+        const ramStr = formatBytes(a.totalRequiredBytes)
+        const fitStr = formatFitBadge(a.verdict)
+        const noteStr = a.notes.join("; ")
+        logger.log(
+          `  ${quantLabel.padEnd(16)} ${sizeStr.padEnd(10)} ${ramStr.padEnd(10)} ${fitStr.padEnd(11)} ${noteStr}`
+        )
+      }
+
+      if (recommended) {
+        const serveFlags: string[] = []
+        if (task === "coding") {
+          serveFlags.push("--profile", "coding")
+        }
+        const recFlags = recommended.recommendedFlags
+        for (let i = 0; i < recFlags.length; i++) {
+          const flag = recFlags[i]
+          if (flag === "--flash-attn") {
+            if (task !== "coding") serveFlags.push("--flash-attn")
+          } else if (flag === "--kv-quant" && recFlags[i + 1]) {
+            const kvVal = recFlags[++i]!
+            if (task !== "coding" || kvVal !== "q8_0") {
+              serveFlags.push("--cache-type-k", kvVal, "--cache-type-v", kvVal)
+            }
+          } else if (flag === "--ctx-size" && recFlags[i + 1]) {
+            serveFlags.push("--ctx-size", recFlags[++i]!)
+          } else if (flag === "--n-cpu-moe" && recFlags[i + 1]) {
+            serveFlags.push("--n-cpu-moe", recFlags[++i]!)
+          }
+        }
+        const serveFlagStr = serveFlags.length > 0 ? ` ${serveFlags.join(" ")}` : ""
+        if (sourceKind === "hf" && hfRepo) {
+          const filter = recommended.quant ?? (recommended.name.split("/").pop() ?? recommended.name)
+          logger.log(`\n  Recommended: homestead pull hf://${hfRepo} --file "${filter}"`)
+          if (serveFlags.length > 0) {
+            logger.log(`  Serve with:  homestead serve <model>${serveFlagStr}`)
+          }
+        } else {
+          logger.log(`\n  Recommended: homestead serve ${target}${serveFlagStr}`)
+        }
+      } else {
+        logger.log(`\n  No variant fits in available memory (${formatBytes(hw.totalBudgetBytes)} total budget).`)
       }
     })
 
