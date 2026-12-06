@@ -31,8 +31,8 @@ describe("isServable", () => {
     expect(isServable(makeModel({ format: "safetensors", engine: "hf-transformers" }))).toBe(false)
   })
 
-  test("mlx models are not servable (no mlx adapter registered)", () => {
-    expect(isServable(makeModel({ format: "mlx", engine: "mlx" }))).toBe(false)
+  test("mlx models are servable (mlx adapter present)", () => {
+    expect(isServable(makeModel({ format: "mlx", engine: "mlx" }))).toBe(true)
   })
 
   test("incomplete downloads are not servable", () => {

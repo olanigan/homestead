@@ -42,11 +42,17 @@ function walkDir(dir: string, maxDepth = 6): Array<{ name: string; size: number;
   }
 }
 
-function detectFormat(files: Array<{ name: string }>, org: string): ModelRecord["format"] {
+function detectFormat(files: Array<{ name: string }>, org: string, modelName = ""): ModelRecord["format"] {
   const names = files.map((f) => f.name.toLowerCase())
+  const orgLower = org.toLowerCase()
+  const nameLower = modelName.toLowerCase()
 
   if (names.some((n) => n.endsWith(".gguf"))) return "gguf"
-  if (org.includes("mlx") || names.some((n) => n.includes("mlx") || n.endsWith(".mlx") || n.includes("mlx_model"))) return "mlx"
+  if (
+    orgLower.includes("mlx") ||
+    nameLower.includes("mlx") ||
+    names.some((n) => n.includes("mlx") || n.endsWith(".mlx") || n.includes("mlx_model"))
+  ) return "mlx"
   if (names.some((n) => n.endsWith(".safetensors"))) return "safetensors"
   if (names.some((n) => n.endsWith(".pt") || n.endsWith(".pth"))) return "pt"
   if (names.some((n) => n.endsWith(".onnx"))) return "onnx"
@@ -149,7 +155,7 @@ function parseHfHub(): HfModelRef[] {
     }
 
     const totalBytes = allFiles.reduce((sum, f) => sum + f.size, 0)
-    const detectedFormat = detectFormat(allFiles, org)
+    const detectedFormat = detectFormat(allFiles, org, modelName)
 
     results.push({
       org: org.replace(/--/g, "/"),
