@@ -9,10 +9,12 @@
  * - Side-by-Side Model Response Cards with TTFD, N_out=0, confidence, and avoided cost
  * - Divergence, Probability Collapse, and Permutation Bias diagnostics
  * - Live Trace & Discrepancy Waterfall with timing breakdown and raw JSON inspect
- * - Live fetching from http://127.0.0.1:11499 with realistic local fallback
+ * - Live fetching from a Homestead server; failures shown as errors
+ * - Labeled simulation when no server is reachable
  */
 import { useState, useEffect, useMemo } from 'react';
 import { S1Judge, type S1JudgeVerdict } from 's1sdk';
+import { evaluateLive } from './arenaEval';
 
 // ---------------------------------------------------------------------------
 // Types & Interfaces
@@ -62,6 +64,10 @@ export interface ModelEvalResult {
   probabilities: Record<string, number>;
   rawJson: any;
   warnings: string[];
+  /** Made up by the browser because no server is reachable */
+  simulated?: boolean;
+  /** Why the request failed; the result fields are then empty */
+  error?: string;
 }
 
 export interface TraceStep {
@@ -358,7 +364,9 @@ function simulateModelInference(
     avoidedSpendUsd,
     probabilities: probs,
     warnings,
+    simulated: true,
     rawJson: {
+      simulated: true,
       model: model.name,
       runtime: model.runtime,
       latency_ms: latencyMs,
@@ -374,6 +382,67 @@ function simulateModelInference(
       n_out_zero_enforced: tokensOut === 0,
       avoided_spend_usd: avoidedSpendUsd
     }
+  };
+}
+
+async function evaluateOnServer(
+  apiBaseUrl: string,
+  model: ModelOption,
+  prompt: string,
+  useCase: UseCase,
+  choices: CandidateChoice[]
+): Promise<ModelEvalResult> {
+  const keys = choices.map(c => c.key);
+  const outcome = await evaluateLive(
+    `${apiBaseUrl}/v1/systemone`,
+    {
+      model: model.id,
+      modelId: model.id,
+      state: prompt,
+      query: prompt,
+      useCase,
+      choices: keys,
+      questions: {
+        eval_choice: {
+          type: 'choice',
+          criteria: Object.fromEntries(choices.map(c => [c.key, c.description]))
+        }
+      }
+    },
+    keys
+  );
+  const base = { modelId: model.id, modelName: model.name, warnings: [] as string[] };
+  if (!outcome.ok) {
+    return {
+      ...base,
+      error: outcome.error,
+      winner: '',
+      confidence: 0,
+      probability: 0,
+      latencyMs: 0,
+      tokensIn: 0,
+      tokensOut: 0,
+      avoidedSpendUsd: 0,
+      probabilities: {},
+      rawJson: { error: outcome.error }
+    };
+  }
+  return {
+    ...base,
+    ...outcome.answer,
+    winnerDescription: choices.find(c => c.key === outcome.answer.winner)?.description,
+    avoidedSpendUsd: 0.0045
+  };
+}
+
+function modelTrace(label: string, res: ModelEvalResult): TraceStep {
+  return {
+    name: `${label} Evaluation [${res.modelName}]`,
+    durationMs: res.latencyMs,
+    status: res.error ? 'fail' : res.simulated ? 'warn' : 'pass',
+    detail: res.error
+      ? `Failed: ${res.error}`
+      : `${res.simulated ? 'SIMULATED, no model ran' : 'Forward pass complete'}. Winner: ${res.winner} (${(res.probability * 100).toFixed(1)}%). Latency: ${res.latencyMs}ms.`
   };
 }
 
@@ -495,6 +564,8 @@ export function SideBySideArena() {
     }
     setEvalResultA(null);
     setEvalResultB(null);
+    setArbitrationResult(null);
+    setTraceLogs([]);
   }
 
   // Load preset benchmark scenario
@@ -503,6 +574,10 @@ export function SideBySideArena() {
     setPromptText(scenario.prompt);
     setCandidates([...scenario.choices]);
     setActiveScenarioId(scenario.id);
+    setEvalResultA(null);
+    setEvalResultB(null);
+    setArbitrationResult(null);
+    setTraceLogs([]);
   }
 
   // Permute choices (Fisher-Yates shuffle)
@@ -551,137 +626,34 @@ export function SideBySideArena() {
       detail: `Parsed prompt (${promptText.length} chars) with ${candidates.length} active option slots.`
     });
 
-    let resA: ModelEvalResult;
-    let resB: ModelEvalResult;
+    // A failed live request stays failed. Simulation is only for no server at all.
+    setArbitrationResult(null);
+    const [resA, resB] = serverEndpointLive
+      ? await Promise.all([
+          evaluateOnServer(apiBaseUrl, modelA, promptText, useCase, candidates),
+          evaluateOnServer(apiBaseUrl, modelB, promptText, useCase, candidates)
+        ])
+      : [
+          simulateModelInference(modelA, promptText, candidates),
+          simulateModelInference(modelB, promptText, candidates)
+        ];
+    trace.push(modelTrace('Model A', resA), modelTrace('Model B', resB));
 
-    // Check live server or use local simulation
-    if (serverEndpointLive) {
-      // Evaluate Model A
-      try {
-        const bodyA = {
-          model: modelA.id,
-          modelId: modelA.id,
-          state: promptText,
-          query: promptText,
-          useCase,
-          choices: candidates.map(c => c.key),
-          questions: {
-            eval_choice: {
-              type: 'choice',
-              criteria: Object.fromEntries(candidates.map(c => [c.key, c.description]))
-            }
-          }
-        };
-        const p1 = fetch(`${apiBaseUrl}/v1/systemone`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(bodyA)
-        }).then(r => r.json());
-
-        const rawA = await p1;
-        const ans = rawA.answers?.eval_choice || {};
-        const winnerKey = ans.winner || ans.choice || rawA.choice || candidates[0].key;
-        const rawProbs = ans.probabilities || rawA.probabilities || {};
-        // Ensure all candidate keys have an explicit probability
-        const normalizedProbs: Record<string, number> = {};
-        candidates.forEach(c => {
-          if (typeof rawProbs[c.key] === 'number' && !isNaN(rawProbs[c.key])) {
-            normalizedProbs[c.key] = rawProbs[c.key];
-          } else if (c.key === winnerKey) {
-            normalizedProbs[c.key] = typeof ans.probability === 'number' ? ans.probability : 0.94;
-          } else {
-            normalizedProbs[c.key] = 0.0;
-          }
-        });
-
-        const probWinner = normalizedProbs[winnerKey] ?? (typeof ans.probability === 'number' ? ans.probability : 0.94);
-
-        resA = {
-          modelId: modelA.id,
-          modelName: modelA.name,
-          winner: winnerKey,
-          winnerDescription: candidates.find(c => c.key === winnerKey)?.description,
-          confidence: typeof ans.confidence === 'number' ? ans.confidence : (typeof rawA.confidence === 'number' ? rawA.confidence : 0.92),
-          probability: probWinner,
-          latencyMs: rawA.latency_ms || rawA.latencyMs || modelA.defaultLatencyMs,
-          tokensOut: rawA.usage?.output_tokens ?? (rawA.tokensOut !== undefined ? rawA.tokensOut : (modelA.isGenerative ? 16 : 0)),
-          tokensIn: rawA.usage?.input_tokens ?? 24,
-          avoidedSpendUsd: rawA.avoided_spend_usd ?? rawA.costAvoided ?? 0.0045,
-          probabilities: normalizedProbs,
-          rawJson: rawA,
-          warnings: rawA.warnings || []
-        };
-      } catch {
-        resA = simulateModelInference(modelA, promptText, candidates);
-      }
-
-      // Evaluate Model B against live server
-      try {
-        const bodyB = {
-          model: modelB.id,
-          modelId: modelB.id,
-          state: promptText,
-          query: promptText,
-          useCase,
-          choices: candidates.map(c => c.key),
-          questions: {
-            eval_choice: {
-              type: 'choice',
-              criteria: Object.fromEntries(candidates.map(c => [c.key, c.description]))
-            }
-          }
-        };
-        const p2 = fetch(`${apiBaseUrl}/v1/systemone`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(bodyB)
-        }).then(r => r.json());
-
-        const rawB = await p2;
-        const ansB = rawB.answers?.eval_choice || {};
-        const winnerKeyB = ansB.winner || ansB.choice || rawB.choice || candidates[0].key;
-        const rawProbsB = ansB.probabilities || rawB.probabilities || {};
-        const normalizedProbsB: Record<string, number> = {};
-        candidates.forEach(c => {
-          if (typeof rawProbsB[c.key] === 'number' && !isNaN(rawProbsB[c.key])) {
-            normalizedProbsB[c.key] = rawProbsB[c.key];
-          } else if (c.key === winnerKeyB) {
-            normalizedProbsB[c.key] = typeof ansB.probability === 'number' ? ansB.probability : 0.94;
-          } else {
-            normalizedProbsB[c.key] = 0.0;
-          }
-        });
-
-        const probWinnerB = normalizedProbsB[winnerKeyB] ?? (typeof ansB.probability === 'number' ? ansB.probability : 0.94);
-
-        resB = {
-          modelId: modelB.id,
-          modelName: modelB.name,
-          winner: winnerKeyB,
-          winnerDescription: candidates.find(c => c.key === winnerKeyB)?.description,
-          confidence: typeof ansB.confidence === 'number' ? ansB.confidence : (typeof rawB.confidence === 'number' ? rawB.confidence : 0.92),
-          probability: probWinnerB,
-          latencyMs: rawB.latency_ms || rawB.latencyMs || modelB.defaultLatencyMs,
-          tokensOut: rawB.usage?.output_tokens ?? (rawB.tokensOut !== undefined ? rawB.tokensOut : (modelB.isGenerative ? 16 : 0)),
-          tokensIn: rawB.usage?.input_tokens ?? 24,
-          avoidedSpendUsd: rawB.avoided_spend_usd ?? rawB.costAvoided ?? 0.0045,
-          probabilities: normalizedProbsB,
-          rawJson: rawB,
-          warnings: rawB.warnings || []
-        };
-      } catch {
-        resB = simulateModelInference(modelB, promptText, candidates);
-      }
-    } else {
-      resA = simulateModelInference(modelA, promptText, candidates);
-      resB = simulateModelInference(modelB, promptText, candidates);
+    const comparable = [resA, resB].every(r => !r.error && !r.simulated);
+    if (!comparable) {
+      trace.push({
+        name: 'Arbitration Skipped',
+        durationMs: 0,
+        status: 'warn',
+        detail: 'Comparison, arbitration and telemetry need two real results.'
+      });
+      setEvalResultA(resA);
+      setEvalResultB(resB);
+      setTraceLogs(trace);
+      setLastExecutedPrompt(promptText);
+      setIsEvaluating(false);
+      return;
     }
-    trace.push({
-      name: `Model B Evaluation [${modelB.name}]`,
-      durationMs: resB.latencyMs,
-      status: 'pass',
-      detail: `Forward pass complete. Winner: ${resB.winner} (${(resB.probability * 100).toFixed(1)}%). Latency: ${resB.latencyMs}ms.`
-    });
 
     // Discrepancy analysis step
     const agreement = resA.winner === resB.winner;
@@ -818,7 +790,8 @@ export function SideBySideArena() {
 
   // Diagnostics calculations
   const hasResults = evalResultA !== null && evalResultB !== null;
-  const isAgreement = hasResults && evalResultA.winner === evalResultB.winner;
+  const isComparable = hasResults && [evalResultA, evalResultB].every(r => !r.error && !r.simulated);
+  const isAgreement = isComparable && evalResultA.winner === evalResultB.winner;
   const isProbabilityCollapseA = hasResults && evalResultA.warnings.length > 0;
   const isProbabilityCollapseB = hasResults && evalResultB.warnings.length > 0;
 
@@ -849,10 +822,10 @@ export function SideBySideArena() {
           />
           <div className="text-right font-mono text-[11px]">
             <span className="text-gray-300 block">
-              {serverEndpointLive ? (apiBaseUrl ? '127.0.0.1:11499 Live' : 'Homestead /v1 Live') : 'Embedded Silicon Sim'}
+              {serverEndpointLive ? (apiBaseUrl ? '127.0.0.1:11499 Live' : 'Homestead /v1 Live') : 'Simulated (no server)'}
             </span>
             <span className="text-[10px] text-muted">
-              {serverEndpointLive ? 'Wire Format Active' : 'Zero-Mock Fallback'}
+              {serverEndpointLive ? 'Wire Format Active' : 'No model is run'}
             </span>
           </div>
         </div>
@@ -1103,8 +1076,18 @@ export function SideBySideArena() {
             <span className="badge-tier1 font-mono text-xs">Model A</span>
           </div>
 
-          {evalResultA ? (
+          {evalResultA?.error ? (
+            <div role="alert" className="p-3 bg-red-950/30 border border-red-800/80 rounded-lg text-xs font-mono text-red-200">
+              <span className="font-semibold block mb-1">Request failed, no result</span>
+              <span className="break-words">{evalResultA.error}</span>
+            </div>
+          ) : evalResultA ? (
             <div className="space-y-4">
+              {evalResultA.simulated && (
+                <div className="p-2.5 bg-amber-950/30 border border-amber-800/80 rounded-lg text-xs text-amber-200 font-mono">
+                  <span className="font-semibold">SIMULATED</span>: no server is reachable, so these numbers are made up by the browser.
+                </div>
+              )}
               {/* Winner Choice Pill */}
               <div className="p-3 bg-surface rounded-lg border border-border">
                 <span className="text-[10px] text-muted font-mono uppercase tracking-wider block mb-1">
@@ -1229,8 +1212,18 @@ export function SideBySideArena() {
             <span className="badge-tier2 font-mono text-xs">Model B</span>
           </div>
 
-          {evalResultB ? (
+          {evalResultB?.error ? (
+            <div role="alert" className="p-3 bg-red-950/30 border border-red-800/80 rounded-lg text-xs font-mono text-red-200">
+              <span className="font-semibold block mb-1">Request failed, no result</span>
+              <span className="break-words">{evalResultB.error}</span>
+            </div>
+          ) : evalResultB ? (
             <div className="space-y-4">
+              {evalResultB.simulated && (
+                <div className="p-2.5 bg-amber-950/30 border border-amber-800/80 rounded-lg text-xs text-amber-200 font-mono">
+                  <span className="font-semibold">SIMULATED</span>: no server is reachable, so these numbers are made up by the browser.
+                </div>
+              )}
               {/* Winner Choice Pill */}
               <div className="p-3 bg-surface rounded-lg border border-border">
                 <span className="text-[10px] text-muted font-mono uppercase tracking-wider block mb-1">
@@ -1342,7 +1335,7 @@ export function SideBySideArena() {
       </div>
 
       {/* Diagnostic & Discrepancy Banner */}
-      {hasResults && (
+      {isComparable && (
         <div
           className={`card p-4 border transition-all ${
             isAgreement
