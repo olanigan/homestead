@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { Registry } from "../src/core/registry.js"
 import { createProviderApp } from "../src/provider/homestead.js"
 import { resolveModelManifest, calculateEntropyConfidence, normalizeDistribution, normalizeSimplex } from "../src/provider/systemone.js"
-import { HomesteadProvider, choice, noul } from "../../../packages/s1sdk/src/index.js"
+import { HomesteadProvider, choice, noul } from "s1sdk"
 import { serve, type Server } from "bun"
 
 describe("System-1 Provider & /v1/systemone API", () => {

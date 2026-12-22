@@ -401,3 +401,18 @@ These are tracked for post-v0.1 consideration:
 - Should the provider server support **TLS** for local-only use? (Unlikely — add if needed)
 - Should we support **multiple concurrent model serves** for load balancing across requesters? (Out of scope — one model at a time per engine instance)
 - Should `/v1/models` support OpenAI's `?owner=<owner>` query parameter? (Defer until a consumer requests it)
+
+## `POST /v1/systemone`
+
+System One decisions (`choice`, `noul`, `score`), executed by Ollama's `/v1/systemone`.
+
+- **Model names** are sent to Ollama as requested. The only exceptions are the HomeRouter
+  aliases listed in `systemone.ts`. `served_model` in the response names the model that ran.
+- **Limits:** `choice` takes 2 to 26 options and `score` takes 2 to 10 levels. Anything else
+  returns 400 `invalid_option_count`; options are never dropped or added.
+- **Defaults:** only known HomeRouter models have default options and calibration. Other
+  models need `criteria` on each `choice`, or the request returns 400 `missing_criteria`.
+- **`noul.verdict`** is true when `noul >= 0.5`. To gate automation on certainty, compare
+  `noul` with your own threshold.
+- **`confidence`** is a measure of how concentrated the answer is, not the probability of the
+  top option. Gate on `probabilities` or `noul`.

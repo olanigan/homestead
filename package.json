@@ -49,6 +49,7 @@
     "@types/bun": "^1.2.9",
     "@types/node": "^25.9.3",
     "eslint": "^10.8.0",
+    "s1sdk": "./vendor/s1sdk-0.1.1.tgz",
     "typescript": "^5.8.3",
     "typescript-eslint": "^8.65.0"
   },

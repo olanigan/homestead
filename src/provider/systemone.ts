@@ -149,6 +149,46 @@ export const CANONICAL_TURN_TYPE_CRITERIA: Record<string, string> = {
 
 const manifestCache = new Map<string, S1ModelManifest>()
 
+const AGENTIC_420M = "s1/homerouter-agentic-420m"
+const SERVICE_420M = "s1/homerouter-service-420m"
+
+/**
+ * The only model names that are rewritten before reaching Ollama. Every other
+ * name is sent exactly as requested; matching parts of a name would silently run
+ * a different model from the one asked for.
+ */
+const MODEL_ALIASES: Record<string, string> = {
+  [AGENTIC_420M]: AGENTIC_420M,
+  [SERVICE_420M]: SERVICE_420M,
+  // Model ids used by the dashboard's side-by-side arena
+  "s1-homerouter-agentic-laya": AGENTIC_420M,
+  "s1-homerouter-agentic-laya-v1.2": AGENTIC_420M,
+  "s1-homerouter-agentic-10ep": AGENTIC_420M,
+  "s1-homerouter-service-420m": SERVICE_420M,
+}
+
+/** Names that pick the agentic or service HomeRouter from the request state. */
+const DUAL_ROUTER_ALIAS = /^(homerouter|hrouter|local|homerouter-420m(-v[\d.]+)?)$/
+
+/** A request the model cannot take as written. Reported as HTTP 400. */
+export class S1RequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: "invalid_option_count" | "missing_criteria"
+  ) {
+    super(message)
+    this.name = "S1RequestError"
+  }
+}
+
+function assertOptionCount(question: string, count: number, min: number, max: number): void {
+  if (count >= min && count <= max) return
+  throw new S1RequestError(
+    `Question '${question}' has ${count} options; this endpoint takes ${min} to ${max}`,
+    "invalid_option_count"
+  )
+}
+
 /**
  * Resolve model metadata and calibration parameters from filesystem or memory.
  */
@@ -219,33 +259,51 @@ export function resolveModelManifest(modelName: string, registry?: Registry): S1
     }
   }
 
-  // 3. Built-in canonical fallback configurations
-  let fallbackOptions: string[] = []
-  if (normalized.includes("agentic") || normalized.includes("coder") || normalized.includes("dev")) {
-    fallbackOptions = CANONICAL_AGENTIC_OPTIONS
-  } else if (normalized.includes("service") || normalized.includes("support")) {
-    fallbackOptions = CANONICAL_SERVICE_OPTIONS
-  } else if (normalized.includes("homerouter") || normalized.includes("hrouter")) {
-    fallbackOptions = CANONICAL_SERVICE_OPTIONS
+  // 3. Built-in manifests, only for names we know. Anything else gets no
+  //    options, size or calibration rather than another model's numbers.
+  const fallbackManifest = builtInManifest(modelName, normalized)
+  manifestCache.set(normalized, fallbackManifest)
+  return fallbackManifest
+}
+
+function builtInManifest(modelName: string, normalized: string): S1ModelManifest {
+  if (normalized === "olanigan/homerouter-s1") {
+    // Values from the model card
+    return {
+      name: modelName,
+      model_family: "homerouter",
+      architecture: "SmallDecisionModel",
+      base_architecture: "ModernBERT-base",
+      num_parameters: 120000000,
+      options: CANONICAL_AGENTIC_OPTIONS,
+      calibration: {
+        temperature: 1.0618,
+        recommended_threshold: 0.9,
+        calibrated_ece: 0.0363,
+        calibrated_brier: 0.4486,
+      },
+    }
   }
 
-  const fallbackManifest: S1ModelManifest = {
+  const alias = MODEL_ALIASES[normalized]
+  if (!alias && !DUAL_ROUTER_ALIAS.test(normalized)) {
+    return { name: modelName }
+  }
+
+  return {
     name: modelName,
     model_family: "homerouter",
     architecture: "SmallDecisionModel",
     base_architecture: "ModernBERT-large",
     num_parameters: 421000000,
-    options: fallbackOptions,
+    options: alias === AGENTIC_420M ? CANONICAL_AGENTIC_OPTIONS : CANONICAL_SERVICE_OPTIONS,
     calibration: {
       temperature: 0.9384,
-      recommended_threshold: 0.90,
+      recommended_threshold: 0.9,
       calibrated_ece: 0.0207,
       calibrated_brier: 0.441,
     },
   }
-
-  manifestCache.set(normalized, fallbackManifest)
-  return fallbackManifest
 }
 
 // ============================================================================
@@ -439,23 +497,19 @@ export function resolveTargetOllamaModel(
 ): string {
   const norm = requestedModel.trim().toLowerCase()
 
-  if (norm === "s1/homerouter-service-420m" || norm.includes("service") || norm.includes("support")) {
-    return "s1/homerouter-service-420m"
-  }
-
-  if (norm === "s1/homerouter-agentic-420m" || norm.includes("agentic") || norm.includes("coder") || norm.includes("dev")) {
-    return "s1/homerouter-agentic-420m"
-  }
+  const alias = MODEL_ALIASES[norm]
+  if (alias) return alias
 
   // Dual homerouter automatic resolution based on manifest options and state context
-  if (norm.includes("homerouter") || norm.includes("hrouter") || norm === "local") {
+  if (DUAL_ROUTER_ALIAS.test(norm)) {
     const isAgenticState =
       /(\bcat\b|\bgrep\b|\bbun\b|\bnpm\b|\bpytest\b|\btest\b|\bcompile\b|\bterminal\b|\bsocket\b|\bport\b|\barchitect\b|\bconsensus\b|\bfile\b|\bsrc\/|\bpath\b)/i.test(
         stateStr
       ) ||
-      (manifest.options && manifest.options.some((o) => CANONICAL_AGENTIC_OPTIONS.includes(o)))
+      (manifest.options && manifest.options !== CANONICAL_SERVICE_OPTIONS &&
+        manifest.options.some((o) => CANONICAL_AGENTIC_OPTIONS.includes(o)))
 
-    return isAgenticState ? "s1/homerouter-agentic-420m" : "s1/homerouter-service-420m"
+    return isAgenticState ? AGENTIC_420M : SERVICE_420M
   }
 
   return requestedModel
@@ -470,14 +524,18 @@ export async function executeSiliconSystemOne(
   stateStr: string,
   questionsMap: Record<string, S1QuestionDef>,
   manifest: S1ModelManifest
-): Promise<{ answers: Record<string, unknown>; usage: { input_tokens: number; output_tokens: number } }> {
+): Promise<{
+  model: string
+  answers: Record<string, unknown>
+  usage: { input_tokens: number; output_tokens: number }
+}> {
   const targetModel = resolveTargetOllamaModel(requestedModel, stateStr, manifest)
 
   const ollamaQuestions: Record<string, any> = {}
 
   for (const [key, qDef] of Object.entries(questionsMap)) {
     if (qDef.type === "choice") {
-      let criteria: Record<string, string> = {}
+      const criteria: Record<string, string> = {}
       const getDesc = (opt: string) =>
         CANONICAL_AGENTIC_CRITERIA[opt] ||
         CANONICAL_SERVICE_CRITERIA[opt] ||
@@ -509,24 +567,14 @@ export async function executeSiliconSystemOne(
           criteria[k] = getDesc(k)
         }
       } else {
-        for (const k of CANONICAL_SERVICE_OPTIONS) {
-          criteria[k] = getDesc(k)
-        }
+        throw new S1RequestError(
+          `Question '${key}' needs criteria: no default options are known for model '${requestedModel}'`,
+          "missing_criteria"
+        )
       }
 
-      // Ollama MLX runner requires between 2 and 26 candidates
-      const entries = Object.entries(criteria)
-      if (entries.length > 26) {
-        const stateLower = stateStr.toLowerCase()
-        const sortedEntries = entries.sort((a, b) => {
-          const aMatch = stateLower.includes(a[0].toLowerCase().replace(/[-_]/g, " ")) ? 1 : 0
-          const bMatch = stateLower.includes(b[0].toLowerCase().replace(/[-_]/g, " ")) ? 1 : 0
-          return bMatch - aMatch
-        })
-        criteria = Object.fromEntries(sortedEntries.slice(0, 26))
-      } else if (entries.length < 2) {
-        criteria["other"] = "other"
-      }
+      // Ollama takes 2 to 26 choices. Never drop or invent options to fit.
+      assertOptionCount(key, Object.keys(criteria).length, 2, 26)
 
       ollamaQuestions[key] = {
         type: "choice",
@@ -556,10 +604,10 @@ export async function executeSiliconSystemOne(
       }
     } else if (qDef.type === "score") {
       let criteria: string[] = ["1", "2", "3", "4", "5"]
-      if (Array.isArray(qDef.criteria) && qDef.criteria.length >= 2) {
-        criteria = qDef.criteria.map(String).slice(0, 10)
-      } else if (Array.isArray(qDef.levels) && qDef.levels.length >= 2) {
-        criteria = qDef.levels.map(String).slice(0, 10)
+      const given = qDef.criteria ?? qDef.levels
+      if (given !== undefined) {
+        criteria = Array.isArray(given) ? given.map(String) : []
+        assertOptionCount(key, criteria.length, 2, 10)
       }
 
       ollamaQuestions[key] = {
@@ -625,8 +673,9 @@ export async function executeSiliconSystemOne(
       }
     } else if (qDef.type === "noul") {
       const noulVal = typeof ans.noul === "number" ? Math.round(ans.noul * 10000) / 10000 : 0.0
-      const threshold = manifest.calibration?.recommended_threshold ?? 0.50
-      const verdict = noulVal >= threshold
+      // The verdict is the more likely side. The manifest's recommended_threshold
+      // is a confidence gate for automation, which callers apply themselves.
+      const verdict = noulVal >= 0.5
       answers[key] = {
         type: "noul",
         noul: noulVal,
@@ -660,7 +709,7 @@ export async function executeSiliconSystemOne(
     outputTokens: 0,
   }
 
-  return { answers, usage }
+  return { model: targetModel, answers, usage }
 }
 
 // ============================================================================
@@ -730,10 +779,13 @@ export function createSystemOneRoutes(registry: Registry): Hono {
     const stateStr = typeof body.state === "string" ? body.state : JSON.stringify(body.state)
 
     // Execute real silicon forward pass on Ollama
-    let siliconResult: { answers: Record<string, unknown>; usage: { input_tokens: number; output_tokens: number } }
+    let siliconResult: Awaited<ReturnType<typeof executeSiliconSystemOne>>
     try {
       siliconResult = await executeSiliconSystemOne(body.model, stateStr, questionsMap, manifest)
     } catch (err: any) {
+      if (err instanceof S1RequestError) {
+        return errorResponse(c, 400, err.message, "invalid_request_error", err.code)
+      }
       return errorResponse(
         c,
         503,
@@ -756,6 +808,7 @@ export function createSystemOneRoutes(registry: Registry): Hono {
 
     return c.json({
       model: body.model,
+      served_model: siliconResult.model,
       provider: "homestead",
       answers: siliconResult.answers,
       latency_ms,
