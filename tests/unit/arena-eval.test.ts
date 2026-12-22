@@ -1,5 +1,5 @@
 import { describe, it, expect } from "bun:test"
-import { evaluateLive } from "../../src/ui/frontend/src/components/arenaEval.js"
+import { evaluateLive, recordDiscrepancy } from "../../src/ui/frontend/src/components/arenaEval.js"
 
 const keys = ["read", "bash"]
 const reply = (status: number, body: unknown) =>
@@ -44,5 +44,16 @@ describe("arena live evaluation", () => {
     ]) {
       expect((await run(reply(200, body))).ok).toBe(false)
     }
+  })
+})
+
+describe("arena discrepancy telemetry", () => {
+  it("reports why an event was not saved", async () => {
+    expect(await recordDiscrepancy("http://x", {}, reply(200, {}))).toBeNull()
+    expect(await recordDiscrepancy("http://x", {}, reply(404, "not found"))).toBe("HTTP 404")
+    const down = (async () => {
+      throw new Error("connection refused")
+    }) as unknown as typeof fetch
+    expect(await recordDiscrepancy("http://x", {}, down)).toBe("connection refused")
   })
 })

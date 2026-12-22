@@ -14,7 +14,7 @@
  */
 import { useState, useEffect, useMemo } from 'react';
 import { S1Judge, type S1JudgeVerdict } from 's1sdk';
-import { evaluateLive } from './arenaEval';
+import { evaluateLive, recordDiscrepancy } from './arenaEval';
 
 // ---------------------------------------------------------------------------
 // Types & Interfaces
@@ -757,19 +757,13 @@ export function SideBySideArena() {
         }
       };
 
-      // Best-effort background POST to telemetry endpoint
-      fetch(`${apiBaseUrl}/v1/telemetry/discrepancies`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(discrepancyPayload)
-      }).catch(() => {
-        fetch(`${apiBaseUrl}/v1/discrepancies`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(discrepancyPayload)
-        }).catch(err => {
-          console.warn('[arena] Telemetry persistence warning:', err);
-        });
+      const problem = await recordDiscrepancy(`${apiBaseUrl}/v1/telemetry/discrepancies`, discrepancyPayload);
+      if (problem) console.warn('[arena] Discrepancy was not saved:', problem);
+      trace.push({
+        name: 'Discrepancy Telemetry',
+        durationMs: 0,
+        status: problem ? 'fail' : 'pass',
+        detail: problem ? `Not saved: ${problem}` : 'Saved on the server.'
       });
     }
 
@@ -1362,7 +1356,7 @@ export function SideBySideArena() {
               </>
             ) : (
               <>
-                Model A selected <span className="text-brand-400 font-bold">&quot;{evalResultA.winner}&quot;</span> while Model B resolved to <span className="text-purple-400 font-bold">&quot;{evalResultB.winner}&quot;</span>. Discrepancy logged for auto-distillation.
+                Model A selected <span className="text-brand-400 font-bold">&quot;{evalResultA.winner}&quot;</span> while Model B resolved to <span className="text-purple-400 font-bold">&quot;{evalResultB.winner}&quot;</span>. 
               </>
             )}
           </p>

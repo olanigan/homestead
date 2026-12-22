@@ -72,3 +72,22 @@ export async function evaluateLive(
     }
   };
 }
+
+/** Saves a disagreement between two models. Returns why it was not saved, or null. */
+export async function recordDiscrepancy(
+  url: string,
+  payload: unknown,
+  fetchImpl: typeof fetch = fetch
+): Promise<string | null> {
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(3000)
+    });
+    return res.ok ? null : `HTTP ${res.status}`;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}

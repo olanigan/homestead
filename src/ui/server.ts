@@ -12,10 +12,7 @@ import { getProcessRssMb } from "../core/process-memory.js"
 import type { ServeOptions } from "../types.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 
-export async function serveUi(
-  port: number,
-  registry: Registry,
-): Promise<void> {
+export async function createUiApp(registry: Registry): Promise<Hono> {
   const app = new Hono()
 
   app.route("/v1", createProviderApp(registry))
@@ -262,6 +259,15 @@ export async function serveUi(
   } catch {
     app.get("/*", (c) => c.text("Web UI not built. Run: cd src/ui/frontend && npm run build\n"))
   }
+
+  return app
+}
+
+export async function serveUi(
+  port: number,
+  registry: Registry,
+): Promise<void> {
+  const app = await createUiApp(registry)
 
   const server = serve({
     fetch: app.fetch,

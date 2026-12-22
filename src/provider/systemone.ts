@@ -853,12 +853,15 @@ export function createSystemOneRoutes(registry: Registry): Hono {
       appendFileSync(filePath, JSON.stringify(event) + "\n", "utf-8")
     } catch (err) {
       console.warn("[telemetry] Failed to append discrepancy event to disk:", err)
+      return errorResponse(c, 500, "Could not save the discrepancy event", "server_error", "telemetry_write_failed")
     }
 
     return c.json({ recorded: true, status: "ok" })
   }
 
   app.post("/v1/telemetry/discrepancies", discrepancyHandler)
+  // `homestead ui` mounts these routes under /v1, so the path also needs to work without the prefix
+  app.post("/telemetry/discrepancies", discrepancyHandler)
   app.post("/v1/discrepancies", discrepancyHandler)
   app.post("/api/discrepancies", discrepancyHandler)
 
