@@ -34,6 +34,17 @@ homestead purge --select  # Pick models to delete from an interactive list
 homestead purge -m "name" -m "other"  # Preview deleting named models (add --yes to apply)
 ```
 
+## Run LFM3 with a drafter
+
+```bash
+make lfm3-setup     # install what is missing, download the model and drafter
+make lfm3-compare   # measure speed with and without the drafter
+make lfm3-serve
+```
+
+Drafters can speed up generation, but not on every machine. See
+[`docs/lfm3-drafters.md`](./docs/lfm3-drafters.md) for options and findings.
+
 ## Try it on Colab
 
 No GPU, no local install — [`examples/colab/`](./examples/colab/) has runnable
