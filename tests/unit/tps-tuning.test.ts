@@ -184,6 +184,7 @@ describe("TPS Tuning & Benchmarking", () => {
         cacheTypeV: "q4_0",
         parallel: 4,
         draftModel: "/models/draft-model.gguf",
+        draftMax: 15,
       }
 
       const argv = adapter.buildArgv(fakeModel, 18799, customOpts)
@@ -206,6 +207,7 @@ describe("TPS Tuning & Benchmarking", () => {
       expect(argv[argv.indexOf("--parallel") + 1]).toBe("4")
       expect(argv).toContain("--model-draft")
       expect(argv[argv.indexOf("--model-draft") + 1]).toBe(resolve("/models/draft-model.gguf"))
+      expect(argv[argv.indexOf("--spec-draft-n-max") + 1]).toBe("15")
     })
 
     it("supports explicitly disabling flash attention", () => {

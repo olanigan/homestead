@@ -8,6 +8,7 @@ import type { ModelRecord, EngineAdapter, ServingProcess, EngineStatus, ServeOpt
 import { globalEmitter } from "../observability/emitter.js"
 import { addServer, removeServer } from "../core/server-state.js"
 import { getProcessRssMb } from "../core/process-memory.js"
+import { reusableServeOptions } from "../core/serve-defaults.js"
 import { runningProcesses } from "./state.js"
 
 const PID_DIR = join(homedir(), ".homestead")
@@ -166,6 +167,9 @@ export function buildMlxArgs(
 
   if (opts?.draftModel) {
     argv.push("--draft-model", resolveMlxModelPath(opts.draftModel))
+    if (typeof opts.draftMax === "number" && opts.draftMax > 0) {
+      argv.push("--num-draft-tokens", String(opts.draftMax))
+    }
   }
 
   return { argv }
@@ -354,6 +358,7 @@ export class MlxAdapter implements EngineAdapter {
       port: resolvedPort,
       endpoint: this.endpointFor(entry),
       startedAt: new Date().toISOString(),
+      serveOptions: reusableServeOptions(opts),
     }
     runningProcesses.set(model.id, sp)
     addServer(sp)

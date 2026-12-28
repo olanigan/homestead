@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Registry } from "../../src/core/registry.js"
 import { ensureServingProcess } from "../../src/provider/serve-model.js"
-import type { ModelRecord, ServingProcess, EngineAdapter } from "../../src/types.js"
+import type { ModelRecord, ServingProcess, EngineAdapter, ServeOptions } from "../../src/types.js"
 
 // Reproduces the Pi trace scenario at the route-decision level: a model is
 // already "serving" via a process that was launched before its GGUF
@@ -35,14 +35,14 @@ function makeModel(overrides: Partial<ModelRecord> = {}): ModelRecord {
 }
 
 function makeFakeEngineManager(running: ServingProcess[]) {
-  const serveCalls: Array<{ model: ModelRecord; port: number }> = []
+  const serveCalls: Array<{ model: ModelRecord; port: number; opts?: ServeOptions }> = []
   const fakeEngine: EngineAdapter = {
     kind: "llama.cpp",
     name: "fake-llama.cpp",
     priority: 1,
     canHandle: () => true,
-    async serve(model, port) {
-      serveCalls.push({ model, port })
+    async serve(model, port, opts) {
+      serveCalls.push({ model, port, opts })
       const sp: ServingProcess = {
         modelId: model.id,
         engineKind: "llama.cpp",
@@ -104,6 +104,25 @@ describe("ensureServingProcess", () => {
     expect(result.proc?.endpoint).toBe("http://127.0.0.1:1/fresh")
     expect(serveCalls.length).toBe(1)
     expect(registry.get(model.id)?.status).toBe("serving")
+  })
+
+  test("keeps the drafter when it respawns a stale process", async () => {
+    const model = makeModel({ id: "ornith-draft", name: "ornith-draft", sourceId: "source-draft" })
+    registry.upsert(model)
+    const { engineManager, serveCalls } = makeFakeEngineManager([{
+      modelId: model.id,
+      engineKind: "llama.cpp",
+      port: 1,
+      pid: 333,
+      endpoint: "http://127.0.0.1:1/stale",
+      startedAt: new Date().toISOString(),
+      ctxSize: 4096,
+      serveOptions: { draftModel: "/m/drafter.gguf", draftMax: 15 },
+    }])
+
+    await ensureServingProcess(model, registry, engineManager)
+
+    expect(serveCalls[0]?.opts).toEqual({ draftModel: "/m/drafter.gguf", draftMax: 15 })
   })
 
   test("reuses the running process without respawning when ctxSize already matches", async () => {

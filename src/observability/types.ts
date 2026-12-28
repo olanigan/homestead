@@ -55,6 +55,9 @@ export interface ResponsePayload {
   prompt_tps?: number
   completion_tps?: number
   ttft_ms?: number
+  /** Speculative decoding: tokens proposed by the drafter, and how many the model kept. */
+  draft_tokens?: number
+  draft_accepted_tokens?: number
 }
 
 export interface ErrorPayload {

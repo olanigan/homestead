@@ -75,4 +75,15 @@ describe("isStaleProcess", () => {
     const model = makeModel({ context_length: 32768 })
     expect(isStaleProcess(makeProc(undefined), model)).toBe(false)
   })
+
+  test("does not flag a context size the user or a profile chose", () => {
+    const model = makeModel({ context_length: 262144 })
+    expect(isStaleProcess({ ...makeProc(8192), serveOptions: { ctxSize: 8192 } }, model)).toBe(false)
+    expect(isStaleProcess({ ...makeProc(65536), serveOptions: { profile: "coding" } }, model)).toBe(false)
+  })
+
+  test("still flags drift when only other options were set", () => {
+    const model = makeModel({ context_length: 32768 })
+    expect(isStaleProcess({ ...makeProc(4096), serveOptions: { draftModel: "/m/d.gguf" } }, model)).toBe(true)
+  })
 })

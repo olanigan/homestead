@@ -9,6 +9,7 @@ import { globalEmitter } from "../observability/emitter.js"
 import { createProviderApp } from "../provider/homestead.js"
 import { BENCH_PRESETS, isBenchTask, runBenchmarkStream, type BenchTask } from "../benchmarks/service.js"
 import { getProcessRssMb } from "../core/process-memory.js"
+import { withServeDefaults } from "../core/serve-defaults.js"
 import type { ServeOptions } from "../types.js"
 import type { BenchmarkRecord } from "../observability/types.js"
 
@@ -67,10 +68,11 @@ export async function serveUi(
             cacheTypeV: typeof body.cacheTypeV === "string" ? body.cacheTypeV : undefined,
             parallel: typeof body.parallel === "number" ? body.parallel : undefined,
             draftModel: typeof body.draftModel === "string" ? body.draftModel : undefined,
+            draftMax: typeof body.draftMax === "number" ? body.draftMax : undefined,
           }
         }
       } catch {}
-      const proc = await engine.serve(model, port, serveOpts)
+      const proc = await engine.serve(model, port, withServeDefaults(model.id, serveOpts))
       registry.updateStatus(model.id, "serving")
       return c.json(proc)
     } catch (err) {
@@ -105,6 +107,8 @@ export async function serveUi(
         batchSize: body.batchSize !== undefined ? Number(body.batchSize) : undefined,
         ubatchSize: body.ubatchSize !== undefined ? Number(body.ubatchSize) : undefined,
         flashAttn: body.flashAttn !== undefined ? Boolean(body.flashAttn) : undefined,
+        draftModel: typeof body.draftModel === "string" ? body.draftModel : undefined,
+        draftMax: typeof body.draftMax === "number" ? body.draftMax : undefined,
       }
 
       const benchPort = 18800 + Math.floor(Math.random() * 80)
@@ -133,7 +137,11 @@ export async function serveUi(
         model_id: model.id,
         model_name: model.name,
         label: body.label || (runs === 1 ? `Single Run (${maxTokens} tokens)` : `${runs} Runs Avg (-t ${serveOpts.threads ?? "auto"})`),
-        config: { ...serveOpts, ...(memoryMb !== undefined ? { memoryMb } : {}) },
+        config: {
+          ...serveOpts,
+          ...(memoryMb !== undefined ? { memoryMb } : {}),
+          ...(summary.draftAcceptanceRate !== undefined ? { draftAcceptanceRate: summary.draftAcceptanceRate } : {}),
+        },
         workload: { task, promptLength: prompt.length, maxTokens, runs },
         prompt_tokens: lastRun?.promptTokens,
         output_tokens: lastRun?.completionTokens,
