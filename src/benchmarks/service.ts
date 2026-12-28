@@ -293,6 +293,9 @@ export interface BenchmarkRunMetrics {
   promptTokens: number
   completionTokens: number
   totalMs: number
+  /** Present only when the server ran with a drafter. */
+  draftTokens?: number
+  draftAcceptedTokens?: number
 }
 
 export interface BenchmarkRunSummary {
@@ -302,6 +305,8 @@ export interface BenchmarkRunSummary {
   avgCompletionTps: number
   avgTotalMs: number
   totalTokens: number
+  /** Accepted / drafted tokens over all runs (0-1); absent when nothing was drafted. */
+  draftAcceptanceRate?: number
 }
 
 export interface RunBenchmarkStreamOptions {
@@ -361,6 +366,8 @@ export async function runBenchmarkStream(
     let serverTtftMs: number | undefined
     let timingsPromptN: number | undefined
     let timingsPredictedN: number | undefined
+    let draftTokens: number | undefined
+    let draftAcceptedTokens: number | undefined
 
     const processLine = (rawLine: string): void => {
       const trimmed = rawLine.trim()
@@ -407,6 +414,10 @@ export async function runBenchmarkStream(
           if (typeof timings.predicted_n === "number" && timings.predicted_n > 0) {
             timingsPredictedN = timings.predicted_n
           }
+          if (typeof timings.draft_n === "number" && timings.draft_n > 0) {
+            draftTokens = timings.draft_n
+            draftAcceptedTokens = timings.draft_n_accepted ?? 0
+          }
         }
       } catch {
         // Ignore malformed SSE lines
@@ -447,6 +458,7 @@ export async function runBenchmarkStream(
       promptTokens,
       completionTokens,
       totalMs,
+      ...(draftTokens !== undefined ? { draftTokens, draftAcceptedTokens } : {}),
     }
     runResults.push(metrics)
     opts.onRunComplete?.(metrics, i, totalRuns)
@@ -458,6 +470,9 @@ export async function runBenchmarkStream(
   const avgTotalMs = round2(runResults.reduce((acc, r) => acc + r.totalMs, 0) / runResults.length)
   const totalTokens = runResults.reduce((acc, r) => acc + r.promptTokens + r.completionTokens, 0)
 
+  const drafted = runResults.reduce((acc, r) => acc + (r.draftTokens ?? 0), 0)
+  const accepted = runResults.reduce((acc, r) => acc + (r.draftAcceptedTokens ?? 0), 0)
+
   return {
     runs: runResults,
     avgTtftMs,
@@ -465,5 +480,6 @@ export async function runBenchmarkStream(
     avgCompletionTps,
     avgTotalMs,
     totalTokens,
+    ...(drafted > 0 ? { draftAcceptanceRate: Number((accepted / drafted).toFixed(4)) } : {}),
   }
 }

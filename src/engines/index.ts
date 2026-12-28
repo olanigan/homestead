@@ -9,6 +9,7 @@ import { globalEmitter } from "../observability/emitter.js"
 import { addServer, removeServer, loadServers } from "../core/server-state.js"
 import { resolveServeOptions } from "../core/profiles.js"
 import { getProcessRssMb } from "../core/process-memory.js"
+import { reusableServeOptions } from "../core/serve-defaults.js"
 
 import { MlxAdapter } from "./mlx.js"
 import { ModalEngineAdapter } from "./modal.js"
@@ -106,6 +107,9 @@ export function buildLlamaArgs(
   }
   if (resolvedOpts?.draftModel) {
     argv.push("--model-draft", resolve(resolvedOpts.draftModel))
+    if (typeof resolvedOpts.draftMax === "number" && resolvedOpts.draftMax > 0) {
+      argv.push("--spec-draft-n-max", String(resolvedOpts.draftMax))
+    }
   }
   if (typeof resolvedOpts?.nCpuMoe === "number" && resolvedOpts.nCpuMoe > 0) {
     argv.push("--n-cpu-moe", String(resolvedOpts.nCpuMoe))
@@ -119,6 +123,11 @@ export function buildLlamaArgs(
 // stale value forever unless something notices the drift and respawns it.
 export function isStaleProcess(proc: ServingProcess, model: ModelRecord): boolean {
   if (proc.engineKind === "modal" || proc.endpoint.startsWith("https://")) {
+    return false
+  }
+  // A context size chosen by the user or a profile is deliberate, not drift.
+  const launched = proc.serveOptions
+  if (launched?.ctxSize || (launched?.profile && launched.profile !== "default")) {
     return false
   }
   return proc.ctxSize !== undefined && proc.ctxSize !== resolveCtxSize(model)
@@ -455,6 +464,7 @@ export class LlamaCppAdapter implements EngineAdapter {
       endpoint: this.endpointFor(entry),
       startedAt: new Date().toISOString(),
       ctxSize,
+      serveOptions: reusableServeOptions(opts),
     }
     runningProcesses.set(model.id, sp)
     addServer(sp)

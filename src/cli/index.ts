@@ -12,6 +12,8 @@ import { BENCH_PRESETS, isBenchTask, runBenchmarkStream, type BenchTask } from "
 import { getProcessRssMb } from "../core/process-memory.js"
 import { resolveProviderApiKey } from "../core/credentials.js"
 import { formatBytes } from "../core/format.js"
+import { clearServeDefaults, setServeDefaults, withServeDefaults } from "../core/serve-defaults.js"
+
 interface ListOptions {
   source?: ModelSource
   format?: string
@@ -193,6 +195,34 @@ export function registerCli(program: Command): void {
     return { model, engine }
   }
 
+  function applyDraftOptions(
+    serveOpts: ServeOptions,
+    opts: { draftModel?: string; draftMax?: string },
+    engineKind: string,
+  ): void {
+    if (opts.draftModel !== undefined) {
+      // MLX also accepts a HuggingFace repo id here; llama.cpp needs a file.
+      if (engineKind === "llama.cpp" && !existsSync(opts.draftModel)) {
+        logger.error(`Draft model not found: ${opts.draftModel}. Expected a path to a .gguf file.`)
+        process.exit(1)
+      }
+      serveOpts.draftModel = resolveDraftPath(opts.draftModel)
+    }
+    if (opts.draftMax !== undefined) {
+      const parsed = Number(opts.draftMax)
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        logger.error(`Invalid --draft-max "${opts.draftMax}". Expected a positive integer.`)
+        process.exit(1)
+      }
+      serveOpts.draftMax = parsed
+    }
+  }
+
+  // Saved options outlive the working directory, so store local paths as absolute.
+  function resolveDraftPath(draftModel: string): string {
+    return existsSync(draftModel) ? resolve(draftModel) : draftModel
+  }
+
   program
     .command("serve")
     .description("Start serving a model")
@@ -211,6 +241,9 @@ export function registerCli(program: Command): void {
     .option("--cache-type-v <type>", "KV cache quantization type for V (f16, q8_0, q4_0, etc.)")
     .option("--np, --parallel <parallel>", "Number of parallel request slots")
     .option("--draft-model <path>", "Path to draft model for speculative decoding")
+    .option("--draft-max <tokens>", "Tokens to draft per step (e.g. 15 for DFlash2, 9 for DSpark; llama.cpp default 3)")
+    .option("--save", "Remember these options for this model, including when an API request starts it")
+    .option("--clear-saved", "Forget the options saved for this model and exit")
     .action(async (name: string, opts: {
       port: string
       detach?: boolean
@@ -230,8 +263,16 @@ export function registerCli(program: Command): void {
       parallel?: string
       np?: string
       draftModel?: string
+      draftMax?: string
+      save?: boolean
+      clearSaved?: boolean
     }) => {
       const { model, engine } = await resolveServableModel(name)
+      if (opts.clearSaved) {
+        const cleared = clearServeDefaults(model.id)
+        logger.log(cleared ? `Cleared saved options for ${model.name}` : `No saved options for ${model.name}`)
+        return
+      }
       const serveOpts: ServeOptions = {
         detach: opts.detach,
       }
@@ -273,19 +314,27 @@ export function registerCli(program: Command): void {
       if (opts.cacheTypeV !== undefined) serveOpts.cacheTypeV = opts.cacheTypeV
       const npVal = opts.parallel ?? opts.np
       if (npVal !== undefined) serveOpts.parallel = parseInt(npVal, 10)
-      if (opts.draftModel !== undefined) serveOpts.draftModel = opts.draftModel
+      applyDraftOptions(serveOpts, opts, engine.kind)
 
-      const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
+      const requestedOpts = withServeDefaults(model.id, serveOpts)
+      const finalServeOpts = requestedOpts.profile ? resolveServeOptions(model, requestedOpts) : requestedOpts
       logger.log(`Starting ${model.name} via ${engine.name} on port ${opts.port}...`)
-      if (serveOpts.profile) {
+      if (requestedOpts.profile) {
         const effectiveCtx = finalServeOpts.ctxSize ?? resolveCtxSize(model)
         logger.log(`  ${formatProfileSummary(finalServeOpts, effectiveCtx)}`)
+      }
+      if (finalServeOpts.draftModel) {
+        logger.log(`  drafter=${finalServeOpts.draftModel} draft-max=${finalServeOpts.draftMax ?? "engine default"}`)
       }
       try {
         const proc = await engine.serve(model, parseInt(opts.port, 10), finalServeOpts)
         registry.updateStatus(model.id, "serving")
         logger.log(`  Serving at ${proc.endpoint}`)
         logger.log(`  PID: ${proc.pid}`)
+        if (opts.save) {
+          setServeDefaults(model.id, requestedOpts)
+          logger.log("  Saved these options for this model.")
+        }
         if (opts.detach) {
           logger.log(`  Detached. Use 'homestead stop ${name}' to stop.`)
           process.exit(0)
@@ -315,6 +364,8 @@ export function registerCli(program: Command): void {
     .option("-b, --batch-size <size>", "Prompt batch size")
     .option("--ub, --ubatch-size <size>", "Physical micro-batch size")
     .option("--fa, --flash-attn", "Enable Flash Attention")
+    .option("--draft-model <path>", "Path to draft model for speculative decoding")
+    .option("--draft-max <tokens>", "Tokens to draft per step (e.g. 15 for DFlash2, 9 for DSpark; llama.cpp default 3)")
     .option("--suite <suite>", "Suite name stored with the saved benchmark", "CLI Bench")
     .option("--label <label>", "Label stored with the saved benchmark")
     .option("--json", "Emit structured JSON output")
@@ -337,6 +388,8 @@ export function registerCli(program: Command): void {
       ub?: string
       flashAttn?: boolean
       fa?: boolean
+      draftModel?: string
+      draftMax?: string
       suite: string
       label?: string
       json?: boolean
@@ -396,6 +449,7 @@ export function registerCli(program: Command): void {
       if (ubatchVal !== undefined) serveOpts.ubatchSize = parseInt(ubatchVal, 10)
       const faVal = opts.flashAttn ?? opts.fa
       if (faVal !== undefined) serveOpts.flashAttn = faVal
+      applyDraftOptions(serveOpts, opts, engine.kind)
 
       const finalServeOpts = serveOpts.profile ? resolveServeOptions(model, serveOpts) : serveOpts
       if (!opts.json) {
@@ -459,7 +513,11 @@ export function registerCli(program: Command): void {
           model_id: model.id,
           model_name: model.name,
           label: opts.label || `${summary.runs.length} Runs Avg (${task}, -t ${serveOpts.threads ?? "auto"})`,
-          config: { ...finalServeOpts, ...(memoryMb !== undefined ? { memoryMb } : {}) },
+          config: {
+            ...finalServeOpts,
+            ...(memoryMb !== undefined ? { memoryMb } : {}),
+            ...(summary.draftAcceptanceRate !== undefined ? { draftAcceptanceRate: summary.draftAcceptanceRate } : {}),
+          },
           workload: { task, promptLength: prompt.length, maxTokens, runs: runsCount },
           prompt_tokens: lastRun?.promptTokens,
           output_tokens: lastRun?.completionTokens,
@@ -514,6 +572,9 @@ export function registerCli(program: Command): void {
           logger.log(`  Avg TTFT:       ${summary.avgTtftMs.toFixed(1)} ms`)
           logger.log(`  Avg Prompt TPS: ${summary.avgPromptTps.toFixed(2)} tok/s`)
           logger.log(`  Avg Output TPS: ${summary.avgCompletionTps.toFixed(2)} tok/s`)
+          if (summary.draftAcceptanceRate !== undefined) {
+            logger.log(`  Draft accepted: ${(summary.draftAcceptanceRate * 100).toFixed(1)}%`)
+          }
           if (memoryMb !== undefined) {
             logger.log(`  Memory RSS:     ${memoryMb.toFixed(1)} MB`)
           }

@@ -132,6 +132,8 @@ describe("Benchmark Service", () => {
                       prompt_per_second: 8827.59,
                       predicted_n: 64,
                       predicted_per_second: 142.35,
+                      draft_n: 80,
+                      draft_n_accepted: 60,
                     },
                   })}\n\n`
                 )
@@ -164,6 +166,9 @@ describe("Benchmark Service", () => {
       expect(summary.avgPromptTps).toBe(8827.59)
       expect(summary.avgCompletionTps).toBe(142.35)
       expect(summary.totalTokens).toBe(192)
+      expect(summary.runs[0]!.draftTokens).toBe(80)
+      expect(summary.runs[0]!.draftAcceptedTokens).toBe(60)
+      expect(summary.draftAcceptanceRate).toBe(0.75)
     })
   })
 })

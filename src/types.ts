@@ -40,6 +40,8 @@ export interface ServeOptions {
   cacheTypeV?: string
   parallel?: number
   draftModel?: string
+  /** Tokens drafted per step; llama.cpp clamps it to the drafter's trained block size. */
+  draftMax?: number
 }
 
 export interface EngineAdapter {
@@ -61,6 +63,8 @@ export interface ServingProcess {
   endpoint: string
   startedAt: string
   ctxSize?: number
+  /** Options the server was launched with, so a respawn can reproduce them. */
+  serveOptions?: ServeOptions
 }
 
 export interface EngineStatus {

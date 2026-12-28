@@ -42,6 +42,8 @@ export interface EngineTimings {
   predicted_ms?: number
   predicted_n?: number
   prompt_n?: number
+  draft_n?: number
+  draft_n_accepted?: number
 }
 
 /**
@@ -313,6 +315,8 @@ export async function proxyToEngine(
               ttft_ms: ttftMs,
               prompt_tps: promptTps,
               completion_tps: completionTps,
+              draft_tokens: timings?.draft_n,
+              draft_accepted_tokens: timings?.draft_n_accepted,
             })
             return
           }
@@ -382,6 +386,8 @@ export async function proxyToEngine(
       ttft_ms: ttftMs,
       prompt_tps: promptTps,
       completion_tps: completionTps,
+      draft_tokens: timings?.draft_n,
+      draft_accepted_tokens: timings?.draft_n_accepted,
     })
     return new Response(JSON.stringify(data), {
       headers: { "Content-Type": "application/json" },

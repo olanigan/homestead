@@ -1,5 +1,6 @@
 import type { Registry } from "../core/registry.js"
-import type { ModelRecord, ServingProcess } from "../types.js"
+import type { ModelRecord, ServeOptions, ServingProcess } from "../types.js"
+import { getServeDefaults, reusableServeOptions } from "../core/serve-defaults.js"
 import { engineManager as defaultEngineManager, isStaleProcess } from "../engines/index.js"
 
 export interface ServeModelError {
@@ -17,11 +18,16 @@ function engineUnavailable(model: ModelRecord): ServeModelError {
   return { status: 503, message: `No compatible engine for format: ${model.format}`, type: "server_error", code: "engine_unavailable" }
 }
 
-async function spawn(model: ModelRecord, registry: Registry, engineManager: EngineManagerLike): Promise<ServeModelResult> {
+async function spawn(
+  model: ModelRecord,
+  registry: Registry,
+  engineManager: EngineManagerLike,
+  opts: ServeOptions = getServeDefaults(model.id),
+): Promise<ServeModelResult> {
   const engine = engineManager.selectEngine(model)
   if (!engine) return { error: engineUnavailable(model) }
   try {
-    const proc = await engine.serve(model, 8080)
+    const proc = await engine.serve(model, 8080, opts)
     registry.updateStatus(model.id, "serving")
     return { proc }
   } catch (err) {
@@ -47,7 +53,9 @@ export async function ensureServingProcess(
   const proc = processes.find((p) => p.modelId === model.id)
   if (!proc || isStaleProcess(proc, model)) {
     registry.updateStatus(model.id, "stopped")
-    return spawn(model, registry, engineManager)
+    // Replace a stale server like for like, so its drafter and tuning survive.
+    const launched = proc?.serveOptions
+    return spawn(model, registry, engineManager, launched ? reusableServeOptions(launched) : undefined)
   }
 
   return { proc }

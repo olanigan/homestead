@@ -228,8 +228,10 @@ describe("buildMlxArgs", () => {
       gpuLayers: "all",
       flashAttn: true,
       draftModel: "LiquidAI/LFM2-350M-MLX-4bit",
+      draftMax: 4,
     })
     expect(argv).toContain("--draft-model")
+    expect(argv[argv.indexOf("--num-draft-tokens") + 1]).toBe("4")
     expect(argv).toContain("LiquidAI/LFM2-350M-MLX-4bit")
     expect(argv).not.toContain("--ctx-size")
     expect(argv).not.toContain("--threads")
